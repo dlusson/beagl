@@ -1,8 +1,9 @@
 pub mod attacks;
 mod magics;
+pub mod movegen;
 mod zobrist;
 
-use crate::types::{Bitboard, Color, Piece, PieceKind, Square};
+use crate::types::{Bitboard, Color, Move, Piece, PieceKind, Square, flag};
 use zobrist::{CASTLING_KEYS, EP_FILE_KEYS, PIECE_KEYS, SIDE_KEY};
 
 pub mod castling {
@@ -136,54 +137,139 @@ impl Board {
         self.hash ^= PIECE_KEYS[piece.index()][square.index()];
     }
 
+    fn remove_piece(&mut self, square: Square) -> Option<Piece> {
+        let piece = self.piece_on(square)?;
+        self.mailbox[square.index()] = None;
+        self.pieces[piece.kind().index()].clear(square);
+        self.colors[piece.color().index()].clear(square);
+        self.hash ^= PIECE_KEYS[piece.index()][square.index()];
+        Some(piece)
+    }
+
+    fn xor_ep_hash(&mut self) {
+        if let Some(square) = self.ep_square {
+            self.hash ^= EP_FILE_KEYS[square.file() as usize];
+        }
+    }
+
+    fn xor_castling_hash(&mut self) {
+        self.hash ^= CASTLING_KEYS[self.castling_rights as usize];
+    }
+
+    /// Make a legal move on a copied board. Debug builds verify king safety.
+    pub fn make_move(&self, mv: Move) -> Self {
+        let moving_side = self.side_to_move;
+        let next = self.make_pseudo_move(mv);
+        debug_assert!(
+            !next.in_check(moving_side),
+            "side that just moved left its king in check: {mv}"
+        );
+        next
+    }
+
+    /// Internal pseudo-move path. Movegen must filter the result with `in_check`.
+    pub(crate) fn make_pseudo_move(&self, mv: Move) -> Self {
+        let mut next = *self;
+        next.make_pseudo_move_in_place(mv);
+        next
+    }
+
+    fn make_pseudo_move_in_place(&mut self, mv: Move) {
+        assert!(!mv.is_null(), "cannot make the null move");
+        let moving_side = self.side_to_move;
+        let from = mv.from();
+        let to = mv.to();
+        let moving = self
+            .piece_on(from)
+            .unwrap_or_else(|| panic!("no piece on moving square {from}"));
+        debug_assert_eq!(moving.color(), moving_side);
+        debug_assert!(
+            self.piece_on(to)
+                .is_none_or(|piece| piece.color() != moving_side)
+        );
+        debug_assert!(
+            self.piece_on(to)
+                .is_none_or(|piece| piece.kind() != PieceKind::King)
+        );
+
+        self.xor_ep_hash();
+        self.ep_square = None;
+        self.xor_castling_hash();
+        self.remove_piece(from);
+
+        if mv.is_en_passant() {
+            let captured_square = Square::from_coords(to.file(), from.rank());
+            let captured = self.remove_piece(captured_square);
+            debug_assert_eq!(captured.map(Piece::kind), Some(PieceKind::Pawn));
+        } else {
+            self.remove_piece(to);
+        }
+
+        let placed = mv
+            .promotion_kind()
+            .map_or(moving, |kind| Piece::new(moving_side, kind));
+        self.put_piece(to, placed);
+
+        if mv.is_castle() {
+            let (rook_file, rook_target_file) = if mv.flag() == flag::KING_CASTLE {
+                (7, 5)
+            } else {
+                (0, 3)
+            };
+            let rook_from = Square::from_coords(rook_file, from.rank());
+            let rook_to = Square::from_coords(rook_target_file, from.rank());
+            let rook = self
+                .remove_piece(rook_from)
+                .expect("castling rook is missing");
+            debug_assert_eq!(rook, Piece::new(moving_side, PieceKind::Rook));
+            self.put_piece(rook_to, rook);
+        }
+
+        self.castling_rights &= CASTLING_MASK[from.index()] & CASTLING_MASK[to.index()];
+        self.xor_castling_hash();
+        if mv.is_double_pawn() {
+            let ep_rank = (from.rank() + to.rank()) / 2;
+            self.ep_square = Some(Square::from_coords(from.file(), ep_rank));
+            self.xor_ep_hash();
+        }
+
+        self.halfmove_clock = if moving.kind() == PieceKind::Pawn || mv.is_capture() {
+            0
+        } else {
+            self.halfmove_clock.saturating_add(1)
+        };
+        if moving_side == Color::Black {
+            self.fullmove_number = self.fullmove_number.saturating_add(1);
+        }
+        self.side_to_move = moving_side.opposite();
+        self.hash ^= SIDE_KEY;
+        self.debug_assert_invariants();
+    }
+
     #[cfg(debug_assertions)]
     pub fn debug_assert_invariants(&self) {
+        let mut expected_pieces = [Bitboard::EMPTY; 6];
+        let mut expected_colors = [Bitboard::EMPTY; 2];
+        for square in Square::ALL {
+            if let Some(piece) = self.piece_on(square) {
+                expected_pieces[piece.kind().index()].set(square);
+                expected_colors[piece.color().index()].set(square);
+            }
+        }
+        assert_eq!(
+            self.pieces, expected_pieces,
+            "mailbox/piece bitboard mismatch"
+        );
+        assert_eq!(
+            self.colors, expected_colors,
+            "mailbox/color occupancy mismatch"
+        );
         for first in 0..6 {
             for second in first + 1..6 {
                 assert_eq!((self.pieces[first] & self.pieces[second]).0, 0);
             }
         }
-        for kind in PieceKind::ALL {
-            let mut expected = Bitboard::EMPTY;
-            for square in Square::ALL {
-                if self
-                    .piece_on(square)
-                    .is_some_and(|piece| piece.kind() == kind)
-                {
-                    expected.set(square);
-                }
-            }
-            assert_eq!(
-                self.pieces[kind.index()],
-                expected,
-                "piece bitboard mismatch"
-            );
-        }
-        for color in Color::ALL {
-            let mut union = Bitboard::EMPTY;
-            for square in Square::ALL {
-                if self
-                    .piece_on(square)
-                    .is_some_and(|piece| piece.color() == color)
-                {
-                    union.set(square);
-                }
-            }
-            assert_eq!(
-                self.colors[color.index()],
-                union,
-                "color occupancy mismatch"
-            );
-        }
-        for square in Square::ALL {
-            let mailbox = self.piece_on(square);
-            let bitboard = mailbox.is_some_and(|piece| {
-                self.pieces[piece.kind().index()].contains(square)
-                    && self.colors[piece.color().index()].contains(square)
-            });
-            assert_eq!(mailbox.is_some(), bitboard, "mailbox mismatch at {square}");
-            assert_eq!(self.occupied().contains(square), mailbox.is_some());
-        }
+        assert_eq!((self.colors[0] & self.colors[1]).0, 0);
         assert_eq!(self.pieces[PieceKind::King.index()].count(), 2);
         assert_eq!(
             (self.pieces[PieceKind::King.index()] & self.colors[0]).count(),
