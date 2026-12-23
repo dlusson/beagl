@@ -1,7 +1,8 @@
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use crate::search::{SearchLimit, search_stub};
+use crate::position::Position;
+use crate::search::{SearchLimit, search};
 
 /// Ten opening, fifteen middlegame, ten endgame, and five edge-case positions.
 pub const BENCH_FENS: [&str; 40] = [
@@ -63,8 +64,9 @@ pub fn run_bench(depth: u32) -> BenchReport {
     let mut total_nodes = 0_u64;
     for fen in BENCH_FENS {
         let stop = AtomicBool::new(false);
-        total_nodes =
-            total_nodes.saturating_add(search_stub(fen, SearchLimit::Depth(depth), &stop).nodes);
+        let position = Position::from_uci(&format!("position fen {fen}"))
+            .expect("bench FENs are valid positions");
+        total_nodes += search(&position, SearchLimit::Depth(depth), &stop).nodes;
     }
     let elapsed = started.elapsed();
     let micros = elapsed.as_micros().max(1);
@@ -96,7 +98,7 @@ mod tests {
     fn bench_node_count_is_deterministic() {
         let first = run_bench(4);
         let second = run_bench(4);
-        assert_eq!(first.nodes, 160);
+        assert_eq!(first.nodes, 40);
         assert_eq!(first.nodes, second.nodes);
     }
 }

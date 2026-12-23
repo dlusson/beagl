@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::search::{SearchLimit, search_stub};
+use crate::position::Position;
+use crate::search::{SearchLimit, search};
+use crate::types::MoveList;
 
 pub fn run_stdio() -> io::Result<()> {
     let stdin = io::stdin();
@@ -20,7 +22,7 @@ pub fn run_stdio() -> io::Result<()> {
 }
 
 struct UciState {
-    position: String,
+    position: Position,
     hash: u32,
     threads: u32,
     stop: Arc<AtomicBool>,
@@ -30,7 +32,7 @@ struct UciState {
 impl Default for UciState {
     fn default() -> Self {
         Self {
-            position: String::new(),
+            position: Position::startpos(),
             hash: 16,
             threads: 1,
             stop: Arc::new(AtomicBool::new(false)),
@@ -57,11 +59,14 @@ impl UciState {
             "setoption" => self.set_option(line),
             "ucinewgame" => {
                 self.stop_worker();
-                self.position.clear();
+                self.position = Position::startpos();
             }
             "position" => {
                 self.stop_worker();
-                self.position = line.to_owned();
+                match Position::from_uci(line) {
+                    Ok(position) => self.position = position,
+                    Err(error) => emit(&format!("info string error {error}")),
+                }
             }
             "go" => self.start_search(line),
             "stop" => self.stop_worker(),
@@ -102,17 +107,21 @@ impl UciState {
         self.stop = Arc::clone(&stop);
         let worker_stop = Arc::clone(&stop);
         self.worker = Some(thread::spawn(move || {
-            let result = search_stub(&position, limit, &worker_stop);
-            emit(&format!(
-                "info depth {} score cp {} nodes {} time {} nps {} pv {}",
-                result.depth,
-                result.score_cp,
-                result.nodes,
-                result.time_ms,
-                result.nps,
-                result.best_move
-            ));
-            emit(&format!("bestmove {}", result.best_move));
+            let result = search(&position, limit, &worker_stop);
+            let pv = format_pv(&result.pv);
+            let mut info = format!(
+                "info depth {} score cp {} nodes {} time {} nps {}",
+                result.depth, result.score_cp, result.nodes, result.time_ms, result.nps
+            );
+            if !pv.is_empty() {
+                info.push_str(&format!(" pv {pv}"));
+            }
+            emit(&info);
+            if result.best_move.is_null() {
+                emit("bestmove 0000");
+            } else {
+                emit(&format!("bestmove {}", result.best_move));
+            }
         }));
     }
 
@@ -124,6 +133,17 @@ impl UciState {
             emit("info string search worker panicked");
         }
     }
+}
+
+fn format_pv(pv: &MoveList) -> String {
+    let mut text = String::new();
+    for mv in pv {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&mv.to_string());
+    }
+    text
 }
 
 fn parse_go(line: &str) -> SearchLimit {
