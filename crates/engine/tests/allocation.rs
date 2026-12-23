@@ -1,10 +1,13 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use engine::bench::BENCH_FENS;
 use engine::board::Board;
 use engine::board::movegen::{GenMode, legal_moves, perft};
+use engine::eval::evaluate;
+use engine::position::Position;
+use engine::search::{SearchLimit, search};
 
 struct CountingAllocator;
 
@@ -33,14 +36,24 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[test]
-fn board_movegen_and_perft_do_not_allocate() {
+fn board_movegen_eval_and_search_do_not_allocate() {
     let boards: Vec<Board> = BENCH_FENS
         .iter()
         .map(|fen| Board::from_fen(fen).unwrap())
         .collect();
+    let positions: Vec<Position> = BENCH_FENS
+        .iter()
+        .take(4)
+        .map(|fen| Position::from_uci(&format!("position fen {fen}")).unwrap())
+        .collect();
+    let stop = AtomicBool::new(false);
     for board in &boards {
         black_box(legal_moves(board, GenMode::All).len());
         black_box(perft(board, 2));
+    }
+    for position in &positions {
+        black_box(evaluate(&position.board()));
+        black_box(search(position, SearchLimit::Depth(2), &stop));
     }
 
     let before = ALLOCATIONS.load(Ordering::Relaxed);
@@ -49,6 +62,10 @@ fn board_movegen_and_perft_do_not_allocate() {
         black_box(legal_moves(board, GenMode::Captures).len());
         black_box(legal_moves(board, GenMode::Quiets).len());
         black_box(perft(board, 2));
+    }
+    for position in &positions {
+        black_box(evaluate(&position.board()));
+        black_box(search(position, SearchLimit::Depth(2), &stop));
     }
     let after = ALLOCATIONS.load(Ordering::Relaxed);
     assert_eq!(

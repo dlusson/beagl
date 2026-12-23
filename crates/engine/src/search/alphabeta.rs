@@ -10,7 +10,7 @@ use super::time::TimeManager;
 
 pub const MAX_PLY: usize = 128;
 
-struct PVTable {
+pub(super) struct PVTable {
     moves: [[Move; MAX_PLY]; MAX_PLY],
     lengths: [usize; MAX_PLY],
 }
@@ -23,17 +23,22 @@ impl PVTable {
         }
     }
 
-    fn preferred(&self, ply: usize) -> Option<Move> {
+    pub(super) fn preferred(&self, ply: usize) -> Option<Move> {
         (self.lengths[ply] != 0).then_some(self.moves[ply][0])
     }
 
-    fn clear(&mut self, ply: usize) {
+    pub(super) fn clear(&mut self, ply: usize) {
         self.lengths[ply] = 0;
     }
 
-    fn record(&mut self, ply: usize, mv: Move) {
-        self.moves[ply][0] = mv;
+    pub(super) fn record(&mut self, ply: usize, mv: Move) {
+        assert!(ply + 1 < MAX_PLY, "PV record exceeds the ply ceiling");
         let child_length = self.lengths[ply + 1];
+        assert!(
+            child_length < MAX_PLY - ply,
+            "PV line exceeds the remaining ply budget"
+        );
+        self.moves[ply][0] = mv;
         for index in 0..child_length {
             self.moves[ply][index + 1] = self.moves[ply + 1][index];
         }
@@ -56,7 +61,7 @@ pub struct Searcher<'a> {
     pub nodes: u64,
     pub seldepth: usize,
     pub aborted: bool,
-    pv: PVTable,
+    pub(super) pv: PVTable,
 }
 
 impl<'a> Searcher<'a> {
@@ -76,7 +81,7 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    fn visit_node(&mut self, ply: usize) -> bool {
+    pub(super) fn visit_node(&mut self, ply: usize) -> bool {
         if self.aborted {
             return false;
         }
@@ -110,8 +115,14 @@ impl<'a> Searcher<'a> {
         mut alpha: Score,
         beta: Score,
     ) -> Score {
+        if depth == 0 {
+            return self.qsearch(board, ply, alpha, beta);
+        }
         if !self.visit_node(ply) {
             return DRAW_SCORE;
+        }
+        if ply + 1 >= MAX_PLY {
+            return terminal_or_evaluate(board, ply);
         }
         let preferred = self.pv.preferred(ply);
         self.pv.clear(ply);
@@ -124,10 +135,6 @@ impl<'a> Searcher<'a> {
                 DRAW_SCORE
             };
         }
-        if depth == 0 {
-            return evaluate(board);
-        }
-        debug_assert!(ply + 1 < MAX_PLY);
 
         let mut best_score = -INFINITY;
         for (index, mv) in moves.iter().enumerate() {
@@ -161,7 +168,18 @@ impl<'a> Searcher<'a> {
     }
 }
 
-fn move_to_front(moves: &mut MoveList, preferred: Option<Move>) {
+pub(super) fn terminal_or_evaluate(board: &Board, ply: usize) -> Score {
+    if legal_moves(board, GenMode::All).is_empty() {
+        return if board.in_check(board.side_to_move) {
+            Score::mated_at(ply)
+        } else {
+            DRAW_SCORE
+        };
+    }
+    evaluate(board)
+}
+
+pub(super) fn move_to_front(moves: &mut MoveList, preferred: Option<Move>) {
     let Some(preferred) = preferred else {
         return;
     };

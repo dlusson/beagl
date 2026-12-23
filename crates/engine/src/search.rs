@@ -6,6 +6,7 @@ use crate::position::Position;
 use crate::types::{DRAW_SCORE, INFINITY, Move, MoveList, Score};
 
 mod alphabeta;
+mod qsearch;
 mod time;
 
 use alphabeta::{MAX_PLY, Searcher};
