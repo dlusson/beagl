@@ -42,7 +42,7 @@ jobs:
           mkdir -p /tmp/fastchess-bin
           tar -xf /tmp/fastchess.tar -C /tmp/fastchess-bin fastchess-linux-x86-64/fastchess
           echo /tmp/fastchess-bin/fastchess-linux-x86-64 >> "$GITHUB_PATH"
-          fastchess --version
+          /tmp/fastchess-bin/fastchess-linux-x86-64/fastchess --version
 
       - name: UCI Compliance
         run: fastchess --compliance ./target/release/engine
