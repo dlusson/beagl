@@ -38,9 +38,11 @@ jobs:
 
       - name: Install fastchess
         run: |
-          git clone --depth 1 https://github.com/Disservin/fastchess.git /tmp/fastchess
-          make -C /tmp/fastchess -j2
-          echo /tmp/fastchess >> "$GITHUB_PATH"
+          curl -fL --retry 3 -o /tmp/fastchess.tar https://github.com/Disservin/fastchess/releases/download/v1.8.3-alpha/fastchess-linux-x86-64.tar
+          mkdir -p /tmp/fastchess-bin
+          tar -xf /tmp/fastchess.tar -C /tmp/fastchess-bin fastchess-linux-x86-64/fastchess
+          echo /tmp/fastchess-bin/fastchess-linux-x86-64 >> "$GITHUB_PATH"
+          fastchess --version
 
       - name: UCI Compliance
         run: fastchess --compliance ./target/release/engine
