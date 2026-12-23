@@ -6,6 +6,7 @@ use crate::eval::evaluate;
 use crate::types::{DRAW_SCORE, INFINITY, Move, MoveList, Score};
 
 use super::SearchLimit;
+use super::draw::DrawTracker;
 use super::time::TimeManager;
 use super::tt::{FLAG_EXACT, FLAG_LOWER, FLAG_UPPER, TTEntry, TranspositionTable, score_from_tt};
 
@@ -64,6 +65,7 @@ pub struct Searcher<'a> {
     pub aborted: bool,
     pub(super) pv: PVTable,
     pub(super) tt: &'a mut TranspositionTable,
+    pub(super) draw: DrawTracker<'a>,
 }
 
 impl<'a> Searcher<'a> {
@@ -81,6 +83,7 @@ impl<'a> Searcher<'a> {
             aborted: false,
             pv: PVTable::new(),
             tt,
+            draw: DrawTracker::new(),
         }
     }
 
@@ -110,6 +113,20 @@ impl<'a> Searcher<'a> {
         self.pv.line(ply)
     }
 
+    pub(super) fn horizon_score(&self, board: &Board, ply: usize) -> Score {
+        if legal_moves(board, GenMode::All).is_empty() {
+            return if board.in_check(board.side_to_move) {
+                Score::mated_at(ply)
+            } else {
+                DRAW_SCORE
+            };
+        }
+        if self.draw.is_draw(board, ply) {
+            return DRAW_SCORE;
+        }
+        evaluate(board)
+    }
+
     pub fn negamax(
         &mut self,
         board: &Board,
@@ -118,7 +135,23 @@ impl<'a> Searcher<'a> {
         alpha: Score,
         beta: Score,
     ) -> Score {
+        self.draw.ensure_root(board, ply);
         self.negamax_inner(board, depth, ply, alpha, beta, true)
+    }
+
+    fn negamax_child(
+        &mut self,
+        child: &Board,
+        depth: u32,
+        ply: usize,
+        alpha: Score,
+        beta: Score,
+        pv_node: bool,
+    ) -> Score {
+        self.draw.push_child(child.hash, ply);
+        let score = -self.negamax_inner(child, depth, ply, alpha, beta, pv_node);
+        self.draw.pop_child(ply);
+        score
     }
 
     fn negamax_inner(
@@ -138,7 +171,7 @@ impl<'a> Searcher<'a> {
             return DRAW_SCORE;
         }
         if ply + 1 >= MAX_PLY {
-            return terminal_or_evaluate(board, ply);
+            return self.horizon_score(board, ply);
         }
         let preferred = self.pv.preferred(ply);
         self.pv.clear(ply);
@@ -150,8 +183,12 @@ impl<'a> Searcher<'a> {
                 DRAW_SCORE
             };
         }
+        if self.draw.is_draw(board, ply) {
+            return DRAW_SCORE;
+        }
 
-        let entry = self.tt.probe(board.hash);
+        let tt_hash = self.draw.tt_hash(board, ply);
+        let entry = self.tt.probe(tt_hash);
         if let Some(entry) = entry
             && let Some(score) = tt_cutoff(&entry, depth, ply, alpha, beta, pv_node)
         {
@@ -170,14 +207,14 @@ impl<'a> Searcher<'a> {
         for (index, mv) in moves.iter().enumerate() {
             let child = board.make_move(*mv);
             let score = if index == 0 {
-                -self.negamax_inner(&child, depth - 1, ply + 1, -beta, -alpha, pv_node)
+                self.negamax_child(&child, depth - 1, ply + 1, -beta, -alpha, pv_node)
             } else {
                 let child_beta = -alpha;
                 let child_alpha = child_beta.decrement();
                 let mut score =
-                    -self.negamax_inner(&child, depth - 1, ply + 1, child_alpha, child_beta, false);
+                    self.negamax_child(&child, depth - 1, ply + 1, child_alpha, child_beta, false);
                 if score > alpha && score < beta {
-                    score = -self.negamax_inner(&child, depth - 1, ply + 1, -beta, -alpha, pv_node);
+                    score = self.negamax_child(&child, depth - 1, ply + 1, -beta, -alpha, pv_node);
                 }
                 score
             };
@@ -205,7 +242,7 @@ impl<'a> Searcher<'a> {
             FLAG_EXACT
         };
         self.tt.store(
-            board.hash,
+            tt_hash,
             best_move,
             best_score,
             depth.min(u32::from(u8::MAX)) as u8,
@@ -234,17 +271,6 @@ fn tt_cutoff(
         FLAG_UPPER if score <= alpha => Some(score),
         _ => None,
     }
-}
-
-pub(super) fn terminal_or_evaluate(board: &Board, ply: usize) -> Score {
-    if legal_moves(board, GenMode::All).is_empty() {
-        return if board.in_check(board.side_to_move) {
-            Score::mated_at(ply)
-        } else {
-            DRAW_SCORE
-        };
-    }
-    evaluate(board)
 }
 
 pub(super) fn move_to_front(moves: &mut MoveList, preferred: Option<Move>) {
@@ -334,7 +360,8 @@ mod tests {
         let mut searcher = Searcher::new(SearchLimit::Depth(2), &stop, &mut tt);
         let score = searcher.negamax(&board, 2, 0, -INFINITY, INFINITY);
         let pv = searcher.line(0);
-        let entry = tt.probe(board.hash).unwrap();
+        let tt_hash = searcher.draw.tt_hash(&board, 0);
+        let entry = tt.probe(tt_hash).unwrap();
         assert_eq!(entry.depth, 2);
         assert_eq!(entry.flag, FLAG_EXACT);
         assert_eq!(entry.best_move, pv.as_slice()[0]);
@@ -348,7 +375,147 @@ mod tests {
         let mut tt = TranspositionTable::new(1);
         let mut searcher = Searcher::new(SearchLimit::Depth(2), &stop, &mut tt);
         searcher.negamax(&board, 2, 0, -INFINITY, INFINITY);
-        assert!(tt.probe(board.hash).is_none());
+        let tt_hash = searcher.draw.tt_hash(&board, 0);
+        assert!(tt.probe(tt_hash).is_none());
+    }
+
+    #[test]
+    fn warm_tt_does_not_reuse_draw_scores_across_halfmove_clocks() {
+        let early = Board::from_fen("4k3/8/8/8/8/8/8/R3K3 w - - 0 1").unwrap();
+        let late = Board::from_fen("4k3/8/8/8/8/8/8/R3K3 w - - 99 80").unwrap();
+        assert_eq!(early.hash, late.hash);
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+
+        let late_hash = {
+            let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
+            let history = [late.hash];
+            searcher.draw.set_history(&history, late.hash);
+            let hash = searcher.draw.tt_hash(&late, 0);
+            let score = searcher.negamax_inner(&late, 1, 0, -INFINITY, INFINITY, false);
+            assert_eq!(score, DRAW_SCORE, "quiet children reach clock 100");
+            hash
+        };
+        assert!(tt.probe(late_hash).is_some());
+
+        let (early_hash, early_nodes) = {
+            let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
+            let history = [early.hash];
+            searcher.draw.set_history(&history, early.hash);
+            let hash = searcher.draw.tt_hash(&early, 0);
+            let _ = searcher.negamax_inner(&early, 1, 0, Score(-1), Score(1), false);
+            (hash, searcher.nodes)
+        };
+        assert_ne!(early_hash, late_hash);
+        assert!(
+            early_nodes > 1,
+            "the clock-zero root must not cut off to the clock-99 draw entry"
+        );
+    }
+
+    #[test]
+    fn warm_tt_does_not_reuse_entries_across_the_emergency_horizon() {
+        let board = Board::from_fen("4k3/8/8/8/8/8/q7/R3K3 w - - 0 1").unwrap();
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let far_ply = MAX_PLY - 2;
+        let far_hash = {
+            let history = [board.hash];
+            let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
+            searcher.draw.set_history(&history, board.hash);
+            for index in 1..=far_ply {
+                let hash = if index == far_ply {
+                    board.hash
+                } else {
+                    0x9e37_79b9_7f4a_7c15 ^ index as u64
+                };
+                searcher.draw.push_child(hash, index);
+            }
+            let hash = searcher.draw.tt_hash(&board, far_ply);
+            let _ = searcher.negamax_inner(&board, 1, far_ply, -INFINITY, INFINITY, false);
+            assert!(searcher.nodes > 1);
+            hash
+        };
+        assert!(tt.probe(far_hash).is_some());
+
+        let (near_hash, near_nodes) = {
+            let history = [board.hash];
+            let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
+            searcher.draw.set_history(&history, board.hash);
+            for index in 1..=10 {
+                let hash = if index == 10 {
+                    board.hash
+                } else {
+                    0x9e37_79b9_7f4a_7c15 ^ index as u64
+                };
+                searcher.draw.push_child(hash, index);
+            }
+            let hash = searcher.draw.tt_hash(&board, 10);
+            let _ = searcher.negamax_inner(&board, 1, 10, -INFINITY, INFINITY, false);
+            (hash, searcher.nodes)
+        };
+        assert_ne!(far_hash, near_hash);
+        assert!(
+            near_nodes > 1,
+            "a horizon entry must not replace a normal qsearch below MAX_PLY"
+        );
+    }
+
+    #[test]
+    fn warm_tt_does_not_reuse_entries_across_positions_at_clock_zero() {
+        let root = Board::startpos();
+        let first =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1").unwrap();
+        let second =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq d3 0 1").unwrap();
+        assert_eq!(first.halfmove_clock, 0);
+        assert_eq!(second.halfmove_clock, 0);
+        assert_ne!(first.hash, second.hash);
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let history = [root.hash];
+
+        let first_hash = {
+            let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
+            searcher.draw.set_history(&history, root.hash);
+            searcher.draw.push_child(first.hash, 1);
+            let hash = searcher.draw.tt_hash(&first, 1);
+            let _ = searcher.negamax_inner(&first, 1, 1, -INFINITY, INFINITY, false);
+            assert!(searcher.nodes > 1);
+            hash
+        };
+        assert!(tt.probe(first_hash).is_some());
+
+        let (second_hash, second_nodes) = {
+            let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
+            searcher.draw.set_history(&history, root.hash);
+            searcher.draw.push_child(second.hash, 1);
+            let hash = searcher.draw.tt_hash(&second, 1);
+            let _ = searcher.negamax_inner(&second, 1, 1, -INFINITY, INFINITY, false);
+            (hash, searcher.nodes)
+        };
+        assert_ne!(first_hash, second_hash);
+        assert!(
+            second_nodes > 1,
+            "an unrelated clock-zero position must not cut off to the first entry"
+        );
+    }
+
+    #[test]
+    fn history_less_searcher_can_be_reused_at_a_new_direct_root() {
+        let first = Board::startpos();
+        let second =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1").unwrap();
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
+        let _ = searcher.negamax(&first, 1, 0, -INFINITY, INFINITY);
+        let first_nodes = searcher.nodes;
+        let _ = searcher.negamax(&second, 1, 0, -INFINITY, INFINITY);
+        let second_nodes = searcher.nodes;
+        assert!(second_nodes > first_nodes);
+        let _ = searcher.negamax(&first, 1, 2, -INFINITY, INFINITY);
+        assert!(searcher.nodes > second_nodes);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use crate::position::Position;
 use crate::types::{DRAW_SCORE, INFINITY, Move, MoveList, Score};
 
 mod alphabeta;
+mod draw;
 mod qsearch;
 mod time;
 mod tt;
@@ -66,6 +67,7 @@ where
     let started = Instant::now();
     let board = position.board();
     let mut searcher = Searcher::new(limit, stop, tt);
+    searcher.draw.set_history(position.history(), board.hash);
     let root_moves = legal_moves(&board, GenMode::All);
     let fallback = root_moves.iter().next().copied().unwrap_or(Move::NULL);
     let mut best_move = fallback;
@@ -73,11 +75,23 @@ where
     if !fallback.is_null() {
         best_pv.push(fallback);
     }
-    let mut best_score = DRAW_SCORE;
+    let root_terminal = root_moves.is_empty().then(|| {
+        if board.in_check(board.side_to_move) {
+            Score::mated_at(0)
+        } else {
+            DRAW_SCORE
+        }
+    });
+    let root_draw = root_terminal.is_none() && searcher.draw.is_draw(&board, 0);
+    let mut best_score = root_terminal.unwrap_or(DRAW_SCORE);
     let mut completed_depth = 0;
-    let max_depth = match limit {
-        SearchLimit::Depth(depth) => depth.min(MAX_PLY as u32 - 1),
-        _ => MAX_PLY as u32 - 1,
+    let max_depth = if root_terminal.is_some() || root_draw {
+        0
+    } else {
+        match limit {
+            SearchLimit::Depth(depth) => depth.min(MAX_PLY as u32 - 1),
+            _ => MAX_PLY as u32 - 1,
+        }
     };
 
     for depth in 1..=max_depth {
@@ -131,6 +145,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::evaluate;
+    use crate::types::MATE_SCORE;
 
     #[test]
     fn fixed_depth_search_is_deterministic() {
@@ -171,12 +187,168 @@ mod tests {
     }
 
     #[test]
-    fn terminal_position_has_no_best_move() {
-        let position = Position::from_uci("position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1").unwrap();
+    fn terminal_position_has_no_best_move_even_at_fifty_moves() {
+        let stop = AtomicBool::new(false);
+        for fen in [
+            "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1",
+            "7k/6Q1/6K1/8/8/8/8/8 b - - 100 80",
+        ] {
+            let position = Position::from_uci(&format!("position fen {fen}")).unwrap();
+            let mut tt = TranspositionTable::new(1);
+            let result = search(&position, SearchLimit::Depth(1), &stop, &mut tt);
+            assert!(result.best_move.is_null());
+            assert_eq!(result.score, Score::mated_at(0));
+            assert_eq!(result.depth, 0);
+            assert_eq!(result.nodes, 0);
+        }
+    }
+
+    #[test]
+    fn mate_delivered_on_the_fifty_move_clock_beats_a_draw() {
+        let position = Position::from_uci("position fen 7k/8/5KQ1/8/8/8/8/8 w - - 99 80").unwrap();
         let stop = AtomicBool::new(false);
         let mut tt = TranspositionTable::new(1);
         let result = search(&position, SearchLimit::Depth(1), &stop, &mut tt);
+        assert_eq!(result.score, Score(MATE_SCORE.0 - 1));
+        assert_eq!(result.best_move.to_string(), "g6g7");
+    }
+
+    #[test]
+    fn root_stalemate_returns_immediately() {
+        let position = Position::from_uci("position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1").unwrap();
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let result = search(&position, SearchLimit::Infinite, &stop, &mut tt);
+        assert_eq!(result.score, DRAW_SCORE);
+        assert_eq!(result.depth, 0);
+        assert_eq!(result.nodes, 0);
         assert!(result.best_move.is_null());
-        assert!(result.score.is_mate());
+    }
+
+    #[test]
+    fn root_insufficient_material_keeps_a_legal_fallback() {
+        let position = Position::from_uci("position fen 4k3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let result = search(&position, SearchLimit::Infinite, &stop, &mut tt);
+        assert_eq!(result.score, DRAW_SCORE);
+        assert_eq!(result.depth, 0);
+        assert_eq!(result.nodes, 0);
+        assert!(!result.best_move.is_null());
+    }
+
+    #[test]
+    fn only_game_threefold_short_circuits_the_root() {
+        let stop = AtomicBool::new(false);
+        let one_cycle = Position::from_uci("position startpos moves g1f3 g8f6 f3g1 f6g8").unwrap();
+        let mut first_tt = TranspositionTable::new(1);
+        let result = search(&one_cycle, SearchLimit::Depth(2), &stop, &mut first_tt);
+        assert!(result.depth > 0);
+        assert!(result.nodes > 0);
+
+        let two_cycles =
+            Position::from_uci("position startpos moves g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1 f6g8")
+                .unwrap();
+        let mut second_tt = TranspositionTable::new(1);
+        let result = search(&two_cycles, SearchLimit::Depth(2), &stop, &mut second_tt);
+        assert_eq!(result.score, DRAW_SCORE);
+        assert_eq!(result.depth, 0);
+        assert_eq!(result.nodes, 0);
+        assert!(!result.best_move.is_null());
+    }
+
+    #[test]
+    fn lichess_mate_in_two_has_the_exact_score_and_move() {
+        // Puzzle 01MOR; Stockfish 19 independently returns the same mate/PV.
+        let position = Position::from_uci(
+            "position fen 1k6/1p2R3/2p1B1r1/p6p/N4r2/8/PPP5/3R3K w - - 2 32 moves a4c5",
+        )
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let result = search(&position, SearchLimit::Depth(3), &stop, &mut tt);
+        assert_eq!(result.score, Score(MATE_SCORE.0 - 3));
+        assert_eq!(result.best_move.to_string(), "f4h4");
+        assert_eq!(result.pv.len(), 3);
+        assert_eq!(result.pv.as_slice()[2].to_string(), "h4h3");
+    }
+
+    #[test]
+    fn lichess_mate_in_three_has_the_exact_score_and_move() {
+        // Puzzle 0MAoG; Stockfish 19 independently returns the same mate/PV.
+        let position = Position::from_uci(
+            "position fen 8/pp1r2bk/2p3pp/2P2p2/1PQ3nq/2N1P3/PB3PPP/3R2K1 w - - 0 26 moves d1d7",
+        )
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let result = search(&position, SearchLimit::Depth(5), &stop, &mut tt);
+        assert_eq!(result.score, Score(MATE_SCORE.0 - 5));
+        assert_eq!(result.best_move.to_string(), "h4f2");
+        assert_eq!(result.pv.len(), 5);
+        assert_eq!(result.pv.as_slice()[4].to_string(), "e1f1");
+    }
+
+    #[test]
+    fn down_a_queen_the_engine_takes_shallow_perpetual_check() {
+        // Stockfish 19 also evaluates this KQ-vs-KR position as a draw and
+        // selects e1a1. The first and fifth positions in Beagl's PV are equal.
+        let position = Position::from_uci("position fen 8/8/1Q6/K7/7k/8/8/4r3 b - - 0 1").unwrap();
+        assert!(evaluate(&position.board()) < DRAW_SCORE);
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let result = search(&position, SearchLimit::Depth(5), &stop, &mut tt);
+        assert_eq!(result.score, DRAW_SCORE);
+        assert_eq!(result.best_move.to_string(), "e1a1");
+        let expected = ["e1a1", "a5b4", "a1b1", "b4a5", "b1a1"];
+        assert_eq!(result.pv.len(), expected.len());
+        for (mv, expected) in result.pv.iter().zip(expected) {
+            assert_eq!(mv.to_string(), expected);
+        }
+
+        let mut replay = position.board();
+        let mut repeated_hash = None;
+        for (index, mv) in result.pv.iter().enumerate() {
+            replay = replay.make_move(*mv);
+            if index == 0 {
+                repeated_hash = Some(replay.hash);
+            }
+            if index % 2 == 0 {
+                assert!(
+                    replay.in_check(replay.side_to_move),
+                    "black PV ply {index} ({mv}) must give check"
+                );
+            }
+        }
+        assert_eq!(replay.hash, repeated_hash.unwrap());
+    }
+
+    #[test]
+    fn winning_side_avoids_threefold_and_takes_mate() {
+        let position = Position::from_uci(
+            "position fen 1n6/8/8/8/8/5KQ1/N7/7k b - - 0 1 moves b8c6 a2b4 c6b8 b4a2 b8c6 a2b4 c6b8",
+        )
+        .unwrap();
+        assert!(
+            legal_moves(&position.board(), GenMode::All)
+                .iter()
+                .any(|mv| mv.to_string() == "b4a2")
+        );
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let result = search(&position, SearchLimit::Depth(1), &stop, &mut tt);
+        assert_eq!(result.score, Score(MATE_SCORE.0 - 1));
+        assert_eq!(result.best_move.to_string(), "g3g2");
+
+        let repetition = Position::from_uci(
+            "position fen 1n6/8/8/8/8/5KQ1/N7/7k b - - 0 1 moves b8c6 a2b4 c6b8 b4a2 b8c6 a2b4 c6b8 b4a2",
+        )
+        .unwrap();
+        let mut draw_tt = TranspositionTable::new(1);
+        let draw = search(&repetition, SearchLimit::Depth(1), &stop, &mut draw_tt);
+        assert_eq!(draw.score, DRAW_SCORE);
+        assert_eq!(draw.depth, 0);
+        assert_eq!(draw.nodes, 0);
+        assert!(!draw.best_move.is_null());
     }
 }

@@ -120,7 +120,9 @@ impl Board {
             }
         }
         hash ^= CASTLING_KEYS[self.castling_rights as usize];
-        if let Some(square) = self.ep_square {
+        if let Some(square) = self.ep_square
+            && self.has_legal_ep_capture()
+        {
             hash ^= EP_FILE_KEYS[square.file() as usize];
         }
         if self.side_to_move == Color::Black {
@@ -147,9 +149,47 @@ impl Board {
     }
 
     fn xor_ep_hash(&mut self) {
-        if let Some(square) = self.ep_square {
+        if let Some(square) = self.ep_square
+            && self.has_legal_ep_capture()
+        {
             self.hash ^= EP_FILE_KEYS[square.file() as usize];
         }
+    }
+
+    /// FIDE repetition identity includes EP only when a legal capture exists.
+    /// The simulation deliberately avoids make_pseudo_move: hashing that path
+    /// would recurse back into this check. King safety does not inspect hash.
+    fn has_legal_ep_capture(&self) -> bool {
+        let Some(to) = self.ep_square else {
+            return false;
+        };
+        if self.piece_on(to).is_some() {
+            return false;
+        }
+        let us = self.side_to_move;
+        let enemy = us.opposite();
+        let forward = if us == Color::White { 1 } else { -1 };
+        for file_delta in [-1, 1] {
+            let Some(from) = to.offset(file_delta, -forward) else {
+                continue;
+            };
+            if self.piece_on(from) != Some(Piece::new(us, PieceKind::Pawn)) {
+                continue;
+            }
+            let captured_square = Square::from_coords(to.file(), from.rank());
+            if self.piece_on(captured_square) != Some(Piece::new(enemy, PieceKind::Pawn)) {
+                continue;
+            }
+
+            let mut next = *self;
+            let _ = next.remove_piece(from);
+            let _ = next.remove_piece(captured_square);
+            next.put_piece(to, Piece::new(us, PieceKind::Pawn));
+            if !next.in_check(us) {
+                return true;
+            }
+        }
+        false
     }
 
     fn xor_castling_hash(&mut self) {
@@ -230,7 +270,6 @@ impl Board {
         if mv.is_double_pawn() {
             let ep_rank = (from.rank() + to.rank()) / 2;
             self.ep_square = Some(Square::from_coords(from.file(), ep_rank));
-            self.xor_ep_hash();
         }
 
         self.halfmove_clock = if moving.kind() == PieceKind::Pawn || mv.is_capture() {
@@ -243,6 +282,7 @@ impl Board {
         }
         self.side_to_move = moving_side.opposite();
         self.hash ^= SIDE_KEY;
+        self.xor_ep_hash();
         self.debug_assert_invariants();
     }
 
@@ -334,5 +374,77 @@ mod tests {
         assert!(!rook_check.in_check(Color::Black));
         let bishop_check = Board::from_fen("4k3/8/8/8/8/2b5/8/4K3 w - - 0 1").unwrap();
         assert!(bishop_check.in_check(Color::White));
+    }
+
+    #[test]
+    fn ep_hash_requires_a_legal_capture() {
+        let no_capturer = Board::from_fen("4k3/8/8/8/P7/8/8/4K3 b - a3 0 1").unwrap();
+        let no_ep = Board::from_fen("4k3/8/8/8/P7/8/8/4K3 b - - 0 1").unwrap();
+        assert!(!no_capturer.has_legal_ep_capture());
+        assert_eq!(no_capturer.ep_square, Some(Square::new(16)));
+        assert_eq!(no_capturer.hash, no_ep.hash);
+
+        let legal = Board::from_fen("4k3/8/8/8/Pp6/8/8/4K3 b - a3 0 1").unwrap();
+        let legal_no_ep = Board::from_fen("4k3/8/8/8/Pp6/8/8/4K3 b - - 0 1").unwrap();
+        assert!(legal.has_legal_ep_capture());
+        assert_ne!(legal.hash, legal_no_ep.hash);
+        assert_eq!(legal.hash, legal.compute_hash_from_scratch());
+    }
+
+    #[test]
+    fn double_push_hashes_ep_only_when_the_capture_is_legal() {
+        let double_push = Move::new(Square::A2, Square::A4, flag::DOUBLE_PAWN);
+        let without_capturer = Board::from_fen("4k3/8/8/8/8/8/P7/4K3 w - - 0 1")
+            .unwrap()
+            .make_move(double_push);
+        let no_ep = Board::from_fen("4k3/8/8/8/P7/8/8/4K3 b - - 0 1").unwrap();
+        assert_eq!(without_capturer.ep_square, Some(Square::new(16)));
+        assert_eq!(without_capturer.hash, no_ep.hash);
+        assert_eq!(
+            without_capturer.hash,
+            without_capturer.compute_hash_from_scratch()
+        );
+
+        let with_capturer = Board::from_fen("4k3/8/8/8/1p6/8/P7/4K3 w - - 0 1")
+            .unwrap()
+            .make_move(double_push);
+        let explicit = Board::from_fen("4k3/8/8/8/Pp6/8/8/4K3 b - a3 0 1").unwrap();
+        let no_ep = Board::from_fen("4k3/8/8/8/Pp6/8/8/4K3 b - - 0 1").unwrap();
+        assert!(with_capturer.has_legal_ep_capture());
+        assert_eq!(with_capturer.hash, explicit.hash);
+        assert_ne!(with_capturer.hash, no_ep.hash);
+        assert_eq!(
+            with_capturer.hash,
+            with_capturer.compute_hash_from_scratch()
+        );
+    }
+
+    #[test]
+    fn incremental_double_push_ignores_a_horizontally_pinned_ep_capture() {
+        let before = Board::from_fen("4k3/6p1/8/4KP1r/8/8/8/8 b - - 0 1").unwrap();
+        let mv = crate::board::movegen::legal_moves(&before, crate::board::movegen::GenMode::All)
+            .iter()
+            .copied()
+            .find(|mv| mv.to_string() == "g7g5")
+            .unwrap();
+        let after = before.make_move(mv);
+        let no_ep = Board::from_fen("4k3/8/8/4KPpr/8/8/8/8 w - - 0 2").unwrap();
+        assert_eq!(after.ep_square, Some(Square::new(46)));
+        assert!(!after.has_legal_ep_capture());
+        assert_eq!(after.hash, after.compute_hash_from_scratch());
+        assert_eq!(after.hash, no_ep.hash);
+    }
+
+    #[test]
+    fn horizontally_pinned_ep_capture_is_not_a_repetition_change() {
+        let pinned = Board::from_fen("4k3/8/8/4KPpr/8/8/8/8 w - g6 0 1").unwrap();
+        let no_ep = Board::from_fen("4k3/8/8/4KPpr/8/8/8/8 w - - 0 1").unwrap();
+        assert!(!pinned.has_legal_ep_capture());
+        assert_eq!(pinned.hash, no_ep.hash);
+        assert!(
+            crate::board::movegen::legal_moves(&pinned, crate::board::movegen::GenMode::Captures)
+                .iter()
+                .all(|mv| !mv.is_en_passant())
+        );
     }
 }

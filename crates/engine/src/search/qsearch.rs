@@ -3,7 +3,7 @@ use crate::board::movegen::{GenMode, legal_moves};
 use crate::eval::{evaluate, piece_value};
 use crate::types::{DRAW_SCORE, INFINITY, Move, MoveList, PieceKind, Score};
 
-use super::alphabeta::{MAX_PLY, Searcher, move_to_front, terminal_or_evaluate};
+use super::alphabeta::{MAX_PLY, Searcher, move_to_front};
 
 fn is_qsearch_move(mv: Move) -> bool {
     mv.is_capture() || mv.promotion_kind() == Some(PieceKind::Queen)
@@ -66,7 +66,7 @@ impl<'a> Searcher<'a> {
         if ply + 1 >= MAX_PLY {
             // Even at the emergency horizon, resolve terminal positions before
             // resorting to a static evaluation.
-            return terminal_or_evaluate(board, ply);
+            return self.horizon_score(board, ply);
         }
 
         let preferred = self.pv.preferred(ply);
@@ -91,6 +91,9 @@ impl<'a> Searcher<'a> {
                 return DRAW_SCORE;
             }
         }
+        if self.draw.is_draw(board, ply) {
+            return DRAW_SCORE;
+        }
 
         order_by_mvv_lva(board, &mut moves);
         move_to_front(&mut moves, preferred);
@@ -111,7 +114,9 @@ impl<'a> Searcher<'a> {
 
         for mv in moves.iter() {
             let child = board.make_move(*mv);
+            self.draw.push_child(child.hash, ply + 1);
             let score = -self.qsearch(&child, ply + 1, -beta, -alpha);
+            self.draw.pop_child(ply + 1);
             if self.aborted {
                 return DRAW_SCORE;
             }

@@ -23,6 +23,8 @@ const TARGETED_FENS: &[&str] = &[
     "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
     "rnbqkbnr/1pp1pppp/p7/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3",
     "4k3/8/8/4KPpr/8/8/8/8 w - g6 0 2",
+    "8/8/1Q6/K7/7k/8/8/4r3 b - - 0 1",
+    "1n6/8/8/8/8/5KQ1/N7/7k b - - 0 1",
 ];
 
 #[derive(Clone, Copy, Debug, Default)]

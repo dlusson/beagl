@@ -169,7 +169,8 @@ fn format_score(score: Score) -> String {
         format!("mate {}", (plies + 1) / 2)
     } else if score.0 <= -MATE_BOUND.0 {
         let plies = score.0 + MATE_SCORE.0;
-        format!("mate -{}", (plies + 1) / 2)
+        let mate = -((plies + 1) / 2);
+        format!("mate {mate}")
     } else {
         format!("cp {}", score.0)
     }
@@ -286,6 +287,7 @@ mod tests {
         assert_eq!(format_score(Score(MATE_SCORE.0 - 1)), "mate 1");
         assert_eq!(format_score(Score(MATE_SCORE.0 - 3)), "mate 2");
         assert_eq!(format_score(Score(-MATE_SCORE.0 + 2)), "mate -1");
+        assert_eq!(format_score(Score::mated_at(0)), "mate 0");
     }
 
     #[test]
