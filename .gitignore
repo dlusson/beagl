@@ -1,0 +1,7 @@
+/target/
+/results/
+/data/*
+!/data/.gitkeep
+!/data/baselines/
+/data/baselines/*
+!/data/baselines/.gitkeep
