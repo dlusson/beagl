@@ -1,0 +1,70 @@
+{
+  "adaptive_rd_note": "RD caps above 80 are required by the current Lichess rating distribution",
+  "brackets": [
+    {
+      "bracket": "1000-1199",
+      "eligible": 461325,
+      "rd_cap": 80
+    },
+    {
+      "bracket": "1200-1399",
+      "eligible": 458661,
+      "rd_cap": 80
+    },
+    {
+      "bracket": "1400-1599",
+      "eligible": 551127,
+      "rd_cap": 80
+    },
+    {
+      "bracket": "1600-1799",
+      "eligible": 525966,
+      "rd_cap": 80
+    },
+    {
+      "bracket": "1800-1999",
+      "eligible": 429880,
+      "rd_cap": 80
+    },
+    {
+      "bracket": "2000-2199",
+      "eligible": 273216,
+      "rd_cap": 80
+    },
+    {
+      "bracket": "2200-2399",
+      "eligible": 124872,
+      "rd_cap": 80
+    },
+    {
+      "bracket": "2400-2599",
+      "eligible": 30430,
+      "rd_cap": 80
+    },
+    {
+      "bracket": "2600-2799",
+      "eligible": 57269,
+      "rd_cap": 100
+    },
+    {
+      "bracket": "2800-2999",
+      "eligible": 4954,
+      "rd_cap": 100
+    },
+    {
+      "bracket": "3000+",
+      "eligible": 1951,
+      "rd_cap": 150
+    }
+  ],
+  "counts": {
+    "dev": 5500,
+    "smoke": 100,
+    "test": 5500
+  },
+  "input": "lichess_db_puzzle.csv.zst",
+  "popularity_min": 80,
+  "position_hashes": "shakmaty Zobrist64 with legal en passant; start FEN and every solution ply",
+  "sampling": "deterministic reservoir; exact quotas; disjoint IDs and position hashes",
+  "seed": 42
+}
