@@ -134,6 +134,7 @@ impl<'a> Searcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::TranspositionTable;
     use crate::types::{Square, flag};
     use std::sync::atomic::AtomicBool;
 
@@ -141,7 +142,8 @@ mod tests {
     fn captures_a_hanging_queen_at_the_horizon() {
         let board = Board::from_fen("4k3/8/8/8/8/8/q7/R3K3 w - - 0 1").unwrap();
         let stop = AtomicBool::new(false);
-        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop, &mut tt);
         let score = searcher.negamax(&board, 0, 0, -INFINITY, INFINITY);
         assert!(score > DRAW_SCORE);
         let pv = searcher.line(0);
@@ -155,13 +157,15 @@ mod tests {
                 .unwrap();
         assert!(checkmate.in_check(checkmate.side_to_move));
         let stop = AtomicBool::new(false);
-        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop, &mut tt);
         let score = searcher.negamax(&checkmate, 0, 0, -INFINITY, Score(-20_000));
         assert_eq!(score, Score::mated_at(0));
 
         let stalemate = Board::from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1").unwrap();
         assert!(!stalemate.in_check(stalemate.side_to_move));
-        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop, &mut tt);
         let score = searcher.negamax(&stalemate, 0, 0, -INFINITY, INFINITY);
         assert_eq!(score, DRAW_SCORE);
         assert!(searcher.line(0).is_empty());
@@ -174,7 +178,8 @@ mod tests {
         assert!(legal_moves(&board, GenMode::Captures).is_empty());
         let legal = legal_moves(&board, GenMode::All);
         let stop = AtomicBool::new(false);
-        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop, &mut tt);
         searcher.negamax(&board, 0, 0, -INFINITY, INFINITY);
         let pv = searcher.line(0);
         assert_eq!(pv.len(), 1);
@@ -185,13 +190,15 @@ mod tests {
     #[test]
     fn ply_ceiling_is_runtime_safe_and_preserves_terminal_scores() {
         let stop = AtomicBool::new(false);
-        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop, &mut tt);
         let score = searcher.negamax(&Board::startpos(), 1, MAX_PLY - 1, -INFINITY, INFINITY);
         assert_eq!(score, evaluate(&Board::startpos()));
         assert_eq!(searcher.nodes, 1);
 
         let checkmate = Board::from_fen("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1").unwrap();
-        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(super::super::SearchLimit::Depth(1), &stop, &mut tt);
         let score = searcher.negamax(&checkmate, 1, MAX_PLY - 1, -INFINITY, INFINITY);
         assert_eq!(score, Score::mated_at(MAX_PLY - 1));
     }

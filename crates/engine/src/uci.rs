@@ -5,7 +5,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::position::Position;
-use crate::search::{SearchInfo, SearchLimit, search_with_callback};
+use crate::search::{SearchInfo, SearchLimit, TranspositionTable, search_with_callback};
 use crate::types::{MATE_BOUND, MATE_SCORE, Move, Score};
 
 pub fn run_stdio() -> io::Result<()> {
@@ -25,8 +25,9 @@ struct UciState {
     position: Position,
     hash: u32,
     threads: u32,
+    tt: Option<TranspositionTable>,
     stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<TranspositionTable>>,
 }
 
 impl Default for UciState {
@@ -35,6 +36,7 @@ impl Default for UciState {
             position: Position::startpos(),
             hash: 16,
             threads: 1,
+            tt: None,
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
         }
@@ -60,6 +62,9 @@ impl UciState {
             "ucinewgame" => {
                 self.stop_worker();
                 self.position = Position::startpos();
+                if let Some(tt) = self.tt.as_mut() {
+                    tt.clear();
+                }
             }
             "position" => {
                 self.stop_worker();
@@ -80,6 +85,7 @@ impl UciState {
     }
 
     fn set_option(&mut self, line: &str) {
+        self.stop_worker();
         let lower = line.to_ascii_lowercase();
         let Some(rest) = lower.strip_prefix("setoption name ") else {
             return;
@@ -91,7 +97,13 @@ impl UciState {
             .and_then(|values| values.split_whitespace().next())
             .and_then(|value| value.parse::<u32>().ok());
         match (name, value) {
-            ("hash", Some(value)) => self.hash = value.clamp(1, 4096),
+            ("hash", Some(value)) => {
+                let value = value.clamp(1, 4096);
+                if value != self.hash {
+                    self.hash = value;
+                    self.tt = None;
+                }
+            }
             ("threads", Some(value)) => self.threads = value.clamp(1, 128),
             _ => {}
         }
@@ -101,27 +113,35 @@ impl UciState {
         self.stop_worker();
         let limit = parse_go(line);
         let position = self.position.clone();
-        let _hash = self.hash;
         let _threads = self.threads;
+        let mut tt = self
+            .tt
+            .take()
+            .unwrap_or_else(|| TranspositionTable::new(self.hash));
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = Arc::clone(&stop);
         let worker_stop = Arc::clone(&stop);
         self.worker = Some(thread::spawn(move || {
-            let result = search_with_callback(&position, limit, &worker_stop, emit_info);
+            let result = search_with_callback(&position, limit, &worker_stop, &mut tt, emit_info);
             if result.best_move.is_null() {
                 emit("bestmove 0000");
             } else {
                 emit(&format!("bestmove {}", result.best_move));
             }
+            tt
         }));
     }
 
     fn stop_worker(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take()
-            && worker.join().is_err()
-        {
-            emit("info string search worker panicked");
+        if let Some(worker) = self.worker.take() {
+            match worker.join() {
+                Ok(tt) => self.tt = Some(tt),
+                Err(_) => {
+                    self.tt = None;
+                    emit("info string search worker panicked");
+                }
+            }
         }
     }
 }
@@ -275,5 +295,20 @@ mod tests {
         state.set_option("setoption name Threads value 0");
         assert_eq!(state.hash, 4096);
         assert_eq!(state.threads, 1);
+        assert!(state.tt.is_none(), "large Hash options must stay lazy");
+    }
+
+    #[test]
+    fn hash_resize_is_lazy_and_newgame_preserves_the_allocation() {
+        let mut state = UciState::default();
+        state.set_option("setoption name Hash value 1");
+        state.tt = Some(TranspositionTable::new(1));
+        state.set_option("setoption name Hash value 2");
+        assert!(state.tt.is_none());
+
+        state.tt = Some(TranspositionTable::new(2));
+        let len = state.tt.as_ref().unwrap().len();
+        state.handle_line("ucinewgame");
+        assert_eq!(state.tt.as_ref().unwrap().len(), len);
     }
 }

@@ -2,7 +2,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use crate::position::Position;
-use crate::search::{SearchLimit, search};
+use crate::search::{SearchLimit, TranspositionTable, search};
 
 /// Ten opening, fifteen middlegame, ten endgame, and five edge-case positions.
 pub const BENCH_FENS: [&str; 40] = [
@@ -60,13 +60,14 @@ pub struct BenchReport {
 }
 
 pub fn run_bench(depth: u32) -> BenchReport {
+    let mut tt = TranspositionTable::new(16);
     let started = Instant::now();
     let mut total_nodes = 0_u64;
     for fen in BENCH_FENS {
         let stop = AtomicBool::new(false);
         let position = Position::from_uci(&format!("position fen {fen}"))
             .expect("bench FENs are valid positions");
-        total_nodes += search(&position, SearchLimit::Depth(depth), &stop).nodes;
+        total_nodes += search(&position, SearchLimit::Depth(depth), &stop, &mut tt).nodes;
     }
     let elapsed = started.elapsed();
     let micros = elapsed.as_micros().max(1);

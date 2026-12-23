@@ -7,6 +7,7 @@ use crate::types::{DRAW_SCORE, INFINITY, Move, MoveList, Score};
 
 use super::SearchLimit;
 use super::time::TimeManager;
+use super::tt::{FLAG_EXACT, FLAG_LOWER, FLAG_UPPER, TTEntry, TranspositionTable, score_from_tt};
 
 pub const MAX_PLY: usize = 128;
 
@@ -62,10 +63,11 @@ pub struct Searcher<'a> {
     pub seldepth: usize,
     pub aborted: bool,
     pub(super) pv: PVTable,
+    pub(super) tt: &'a mut TranspositionTable,
 }
 
 impl<'a> Searcher<'a> {
-    pub fn new(limit: SearchLimit, stop: &'a AtomicBool) -> Self {
+    pub fn new(limit: SearchLimit, stop: &'a AtomicBool, tt: &'a mut TranspositionTable) -> Self {
         let node_limit = match limit {
             SearchLimit::Nodes(nodes) => Some(nodes),
             _ => None,
@@ -78,6 +80,7 @@ impl<'a> Searcher<'a> {
             seldepth: 0,
             aborted: false,
             pv: PVTable::new(),
+            tt,
         }
     }
 
@@ -112,12 +115,25 @@ impl<'a> Searcher<'a> {
         board: &Board,
         depth: u32,
         ply: usize,
+        alpha: Score,
+        beta: Score,
+    ) -> Score {
+        self.negamax_inner(board, depth, ply, alpha, beta, true)
+    }
+
+    fn negamax_inner(
+        &mut self,
+        board: &Board,
+        depth: u32,
+        ply: usize,
         mut alpha: Score,
         beta: Score,
+        pv_node: bool,
     ) -> Score {
         if depth == 0 {
             return self.qsearch(board, ply, alpha, beta);
         }
+        let original_alpha = alpha;
         if !self.visit_node(ply) {
             return DRAW_SCORE;
         }
@@ -127,7 +143,6 @@ impl<'a> Searcher<'a> {
         let preferred = self.pv.preferred(ply);
         self.pv.clear(ply);
         let mut moves = legal_moves(board, GenMode::All);
-        move_to_front(&mut moves, preferred);
         if moves.is_empty() {
             return if board.in_check(board.side_to_move) {
                 Score::mated_at(ply)
@@ -136,17 +151,33 @@ impl<'a> Searcher<'a> {
             };
         }
 
+        let entry = self.tt.probe(board.hash);
+        if let Some(entry) = entry
+            && let Some(score) = tt_cutoff(&entry, depth, ply, alpha, beta, pv_node)
+        {
+            return score;
+        }
+        move_to_front(&mut moves, preferred);
+        if let Some(tt_move) = entry
+            .map(|entry| entry.best_move)
+            .filter(|mv| !mv.is_null())
+        {
+            move_to_front(&mut moves, Some(tt_move));
+        }
+
         let mut best_score = -INFINITY;
+        let mut best_move = Move::NULL;
         for (index, mv) in moves.iter().enumerate() {
             let child = board.make_move(*mv);
             let score = if index == 0 {
-                -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha)
+                -self.negamax_inner(&child, depth - 1, ply + 1, -beta, -alpha, pv_node)
             } else {
                 let child_beta = -alpha;
                 let child_alpha = child_beta.decrement();
-                let mut score = -self.negamax(&child, depth - 1, ply + 1, child_alpha, child_beta);
+                let mut score =
+                    -self.negamax_inner(&child, depth - 1, ply + 1, child_alpha, child_beta, false);
                 if score > alpha && score < beta {
-                    score = -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha);
+                    score = -self.negamax_inner(&child, depth - 1, ply + 1, -beta, -alpha, pv_node);
                 }
                 score
             };
@@ -155,6 +186,7 @@ impl<'a> Searcher<'a> {
             }
             if score > best_score {
                 best_score = score;
+                best_move = *mv;
                 self.pv.record(ply, *mv);
             }
             if score > alpha {
@@ -164,7 +196,43 @@ impl<'a> Searcher<'a> {
                 break;
             }
         }
+
+        let flag = if best_score <= original_alpha {
+            FLAG_UPPER
+        } else if best_score >= beta {
+            FLAG_LOWER
+        } else {
+            FLAG_EXACT
+        };
+        self.tt.store(
+            board.hash,
+            best_move,
+            best_score,
+            depth.min(u32::from(u8::MAX)) as u8,
+            ply,
+            flag,
+        );
         best_score
+    }
+}
+
+fn tt_cutoff(
+    entry: &TTEntry,
+    depth: u32,
+    ply: usize,
+    alpha: Score,
+    beta: Score,
+    pv_node: bool,
+) -> Option<Score> {
+    if pv_node || u32::from(entry.depth) < depth {
+        return None;
+    }
+    let score = score_from_tt(entry.score, ply);
+    match entry.flag {
+        FLAG_EXACT => Some(score),
+        FLAG_LOWER if score >= beta => Some(score),
+        FLAG_UPPER if score <= alpha => Some(score),
+        _ => None,
     }
 }
 
@@ -197,7 +265,8 @@ mod tests {
     fn finds_mate_in_one_with_correct_score_and_pv() {
         let board = Board::from_fen("7k/8/5KQ1/8/8/8/8/8 w - - 0 1").unwrap();
         let stop = AtomicBool::new(false);
-        let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
         let score = searcher.negamax(&board, 1, 0, -INFINITY, INFINITY);
         assert_eq!(score, Score(MATE_SCORE.0 - 1));
         let pv = searcher.line(0);
@@ -206,17 +275,100 @@ mod tests {
     }
 
     #[test]
-    fn fixed_depth_search_is_deterministic() {
+    fn fixed_depth_search_is_deterministic_with_identical_tt_state() {
         let board = Board::startpos();
         let stop = AtomicBool::new(false);
-        let mut first = Searcher::new(SearchLimit::Depth(2), &stop);
+        let mut first_tt = TranspositionTable::new(1);
+        let mut second_tt = TranspositionTable::new(1);
+        let mut first = Searcher::new(SearchLimit::Depth(2), &stop, &mut first_tt);
         let first_score = first.negamax(&board, 2, 0, -INFINITY, INFINITY);
         let first_pv = first.line(0);
         let first_nodes = first.nodes;
-        let mut second = Searcher::new(SearchLimit::Depth(2), &stop);
+        let mut second = Searcher::new(SearchLimit::Depth(2), &stop, &mut second_tt);
         let second_score = second.negamax(&board, 2, 0, -INFINITY, INFINITY);
         assert_eq!(first_score, second_score);
         assert_eq!(first_pv, second.line(0));
         assert_eq!(first_nodes, second.nodes);
+    }
+
+    #[test]
+    fn cutoffs_respect_depth_flags_windows_and_pv_nodes() {
+        let exact = TTEntry {
+            key: 0,
+            best_move: Move::NULL,
+            score: 100,
+            depth: 4,
+            flag: FLAG_EXACT,
+        };
+        assert_eq!(
+            tt_cutoff(&exact, 4, 0, Score(-50), Score(50), false),
+            Some(Score(100))
+        );
+        assert_eq!(tt_cutoff(&exact, 5, 0, Score(-50), Score(50), false), None);
+        assert_eq!(tt_cutoff(&exact, 4, 0, Score(-50), Score(50), true), None);
+        let lower = TTEntry {
+            flag: FLAG_LOWER,
+            ..exact
+        };
+        assert_eq!(
+            tt_cutoff(&lower, 4, 0, Score(-50), Score(100), false),
+            Some(Score(100))
+        );
+        assert_eq!(tt_cutoff(&lower, 4, 0, Score(-50), Score(101), false), None);
+        let upper = TTEntry {
+            flag: FLAG_UPPER,
+            ..exact
+        };
+        assert_eq!(
+            tt_cutoff(&upper, 4, 0, Score(100), Score(150), false),
+            Some(Score(100))
+        );
+        assert_eq!(tt_cutoff(&upper, 4, 0, Score(99), Score(150), false), None);
+    }
+
+    #[test]
+    fn completed_root_search_stores_an_exact_entry() {
+        let board = Board::startpos();
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(SearchLimit::Depth(2), &stop, &mut tt);
+        let score = searcher.negamax(&board, 2, 0, -INFINITY, INFINITY);
+        let pv = searcher.line(0);
+        let entry = tt.probe(board.hash).unwrap();
+        assert_eq!(entry.depth, 2);
+        assert_eq!(entry.flag, FLAG_EXACT);
+        assert_eq!(entry.best_move, pv.as_slice()[0]);
+        assert_eq!(score_from_tt(entry.score, 0), score);
+    }
+
+    #[test]
+    fn aborted_search_does_not_store_an_entry() {
+        let board = Board::startpos();
+        let stop = AtomicBool::new(true);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(SearchLimit::Depth(2), &stop, &mut tt);
+        searcher.negamax(&board, 2, 0, -INFINITY, INFINITY);
+        assert!(tt.probe(board.hash).is_none());
+    }
+
+    #[test]
+    fn warm_tt_preserves_the_result_and_reduces_nodes() {
+        let board = Board::startpos();
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let (first_score, first_pv, first_nodes) = {
+            let mut searcher = Searcher::new(SearchLimit::Depth(3), &stop, &mut tt);
+            let score = searcher.negamax(&board, 3, 0, -INFINITY, INFINITY);
+            (score, searcher.line(0), searcher.nodes)
+        };
+        let (second_score, second_pv, second_nodes) = {
+            let mut searcher = Searcher::new(SearchLimit::Depth(3), &stop, &mut tt);
+            let score = searcher.negamax(&board, 3, 0, -INFINITY, INFINITY);
+            (score, searcher.line(0), searcher.nodes)
+        };
+        assert_eq!(first_score, second_score);
+        assert_eq!(first_pv, second_pv);
+        assert!(second_nodes > 1, "the PV root must not take a TT cutoff");
+        assert!(second_nodes < first_nodes);
     }
 }

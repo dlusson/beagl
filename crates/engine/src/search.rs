@@ -8,8 +8,10 @@ use crate::types::{DRAW_SCORE, INFINITY, Move, MoveList, Score};
 mod alphabeta;
 mod qsearch;
 mod time;
+mod tt;
 
 use alphabeta::{MAX_PLY, Searcher};
+pub use tt::TranspositionTable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchLimit {
@@ -42,14 +44,20 @@ pub struct SearchInfo<'a> {
     pub pv: &'a [Move],
 }
 
-pub fn search(position: &Position, limit: SearchLimit, stop: &AtomicBool) -> SearchResult {
-    search_with_callback(position, limit, stop, |_| {})
+pub fn search(
+    position: &Position,
+    limit: SearchLimit,
+    stop: &AtomicBool,
+    tt: &mut TranspositionTable,
+) -> SearchResult {
+    search_with_callback(position, limit, stop, tt, |_| {})
 }
 
 pub fn search_with_callback<F>(
     position: &Position,
     limit: SearchLimit,
     stop: &AtomicBool,
+    tt: &mut TranspositionTable,
     mut callback: F,
 ) -> SearchResult
 where
@@ -57,7 +65,7 @@ where
 {
     let started = Instant::now();
     let board = position.board();
-    let mut searcher = Searcher::new(limit, stop);
+    let mut searcher = Searcher::new(limit, stop, tt);
     let root_moves = legal_moves(&board, GenMode::All);
     let fallback = root_moves.iter().next().copied().unwrap_or(Move::NULL);
     let mut best_move = fallback;
@@ -128,8 +136,10 @@ mod tests {
     fn fixed_depth_search_is_deterministic() {
         let stop = AtomicBool::new(false);
         let position = Position::startpos();
-        let first = search(&position, SearchLimit::Depth(3), &stop);
-        let second = search(&position, SearchLimit::Depth(3), &stop);
+        let mut first_tt = TranspositionTable::new(1);
+        let mut second_tt = TranspositionTable::new(1);
+        let first = search(&position, SearchLimit::Depth(3), &stop, &mut first_tt);
+        let second = search(&position, SearchLimit::Depth(3), &stop, &mut second_tt);
         assert_eq!(first.nodes, second.nodes);
         assert_eq!(first.best_move, second.best_move);
         assert_eq!(first.score, second.score);
@@ -140,7 +150,8 @@ mod tests {
     #[test]
     fn pre_set_stop_still_returns_a_legal_fallback() {
         let stop = AtomicBool::new(true);
-        let result = search(&Position::startpos(), SearchLimit::Infinite, &stop);
+        let mut tt = TranspositionTable::new(1);
+        let result = search(&Position::startpos(), SearchLimit::Infinite, &stop, &mut tt);
         assert_eq!(result.nodes, 0);
         assert!(!result.best_move.is_null());
     }
@@ -149,8 +160,10 @@ mod tests {
     fn node_limit_is_exact_and_deterministic() {
         let stop = AtomicBool::new(false);
         let position = Position::startpos();
-        let first = search(&position, SearchLimit::Nodes(32), &stop);
-        let second = search(&position, SearchLimit::Nodes(32), &stop);
+        let mut first_tt = TranspositionTable::new(1);
+        let mut second_tt = TranspositionTable::new(1);
+        let first = search(&position, SearchLimit::Nodes(32), &stop, &mut first_tt);
+        let second = search(&position, SearchLimit::Nodes(32), &stop, &mut second_tt);
         assert_eq!(first.nodes, 32);
         assert_eq!(first.nodes, second.nodes);
         assert_eq!(first.best_move, second.best_move);
@@ -161,7 +174,8 @@ mod tests {
     fn terminal_position_has_no_best_move() {
         let position = Position::from_uci("position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1").unwrap();
         let stop = AtomicBool::new(false);
-        let result = search(&position, SearchLimit::Depth(1), &stop);
+        let mut tt = TranspositionTable::new(1);
+        let result = search(&position, SearchLimit::Depth(1), &stop, &mut tt);
         assert!(result.best_move.is_null());
         assert!(result.score.is_mate());
     }

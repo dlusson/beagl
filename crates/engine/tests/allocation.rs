@@ -7,7 +7,7 @@ use engine::board::Board;
 use engine::board::movegen::{GenMode, legal_moves, perft};
 use engine::eval::evaluate;
 use engine::position::Position;
-use engine::search::{SearchLimit, search};
+use engine::search::{SearchLimit, TranspositionTable, search};
 
 struct CountingAllocator;
 
@@ -47,13 +47,14 @@ fn board_movegen_eval_and_search_do_not_allocate() {
         .map(|fen| Position::from_uci(&format!("position fen {fen}")).unwrap())
         .collect();
     let stop = AtomicBool::new(false);
+    let mut tt = TranspositionTable::new(1);
     for board in &boards {
         black_box(legal_moves(board, GenMode::All).len());
         black_box(perft(board, 2));
     }
     for position in &positions {
         black_box(evaluate(&position.board()));
-        black_box(search(position, SearchLimit::Depth(2), &stop));
+        black_box(search(position, SearchLimit::Depth(2), &stop, &mut tt));
     }
 
     let before = ALLOCATIONS.load(Ordering::Relaxed);
@@ -65,7 +66,7 @@ fn board_movegen_eval_and_search_do_not_allocate() {
     }
     for position in &positions {
         black_box(evaluate(&position.board()));
-        black_box(search(position, SearchLimit::Depth(2), &stop));
+        black_box(search(position, SearchLimit::Depth(2), &stop, &mut tt));
     }
     let after = ALLOCATIONS.load(Ordering::Relaxed);
     assert_eq!(
