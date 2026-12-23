@@ -60,10 +60,15 @@ pub struct BenchReport {
 }
 
 pub fn run_bench(depth: u32) -> BenchReport {
+    run_bench_positions(&BENCH_FENS, depth)
+}
+
+fn run_bench_positions(fens: &[&str], depth: u32) -> BenchReport {
     let mut tt = TranspositionTable::new(16);
     let started = Instant::now();
     let mut total_nodes = 0_u64;
-    for fen in BENCH_FENS {
+    for fen in fens {
+        tt.clear();
         let stop = AtomicBool::new(false);
         let position = Position::from_uci(&format!("position fen {fen}"))
             .expect("bench FENs are valid positions");
@@ -101,5 +106,13 @@ mod tests {
         let second = run_bench(4);
         assert!(first.nodes > 0);
         assert_eq!(first.nodes, second.nodes);
+    }
+
+    #[test]
+    fn bench_clears_the_tt_between_repeated_positions() {
+        let fen = crate::fen::START_FEN;
+        let single = run_bench_positions(&[fen], 2);
+        let double = run_bench_positions(&[fen, fen], 2);
+        assert_eq!(double.nodes, 2 * single.nodes);
     }
 }

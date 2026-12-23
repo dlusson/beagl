@@ -15,6 +15,15 @@ pub(crate) struct TTEntry {
     pub flag: u8,
 }
 
+const _: () = assert!(size_of::<TTEntry>() == 8, "TTEntry must be exactly 8 bytes");
+const _: () = assert!(
+    std::mem::offset_of!(TTEntry, best_move) == 2
+        && std::mem::offset_of!(TTEntry, score) == 4
+        && std::mem::offset_of!(TTEntry, depth) == 6
+        && std::mem::offset_of!(TTEntry, flag) == 7,
+    "TTEntry field layout must match the 8-byte wire layout"
+);
+
 pub(crate) fn score_to_tt(score: Score, ply: usize) -> i16 {
     if score.0 >= MATE_BOUND.0 {
         score.0 + ply as i16
@@ -166,8 +175,14 @@ mod tests {
         let mut table = TranspositionTable::new(1);
         table.store(1, test_move(), Score(MATE_SCORE.0 - 7), 4, 7, FLAG_EXACT);
         table.store(2, test_move(), Score::mated_at(7), 4, 7, FLAG_EXACT);
-        assert_eq!(table.probe(1).unwrap().score, MATE_SCORE.0);
-        assert_eq!(table.probe(2).unwrap().score, -MATE_SCORE.0);
+        let positive = table.probe(1).unwrap();
+        let negative = table.probe(2).unwrap();
+        assert_eq!(positive.score, MATE_SCORE.0);
+        assert_eq!(negative.score, -MATE_SCORE.0);
+        assert_eq!(score_from_tt(positive.score, 0), Score(MATE_SCORE.0));
+        assert_eq!(score_from_tt(positive.score, 7), Score(MATE_SCORE.0 - 7));
+        assert_eq!(score_from_tt(negative.score, 0), Score(-MATE_SCORE.0));
+        assert_eq!(score_from_tt(negative.score, 7), Score::mated_at(7));
     }
 
     #[test]

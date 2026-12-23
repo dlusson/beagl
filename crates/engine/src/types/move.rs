@@ -21,6 +21,7 @@ pub mod flag {
 
 /// Packed move: from bits 0..5, to bits 6..11, flag bits 12..15.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
 pub struct Move(pub u16);
 
 impl Move {
