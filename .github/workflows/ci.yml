@@ -1,0 +1,72 @@
+name: Engine CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format & Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit Tests & Debug Invariants
+        run: cargo test --workspace
+
+      - name: Build Release Binaries
+        run: cargo build --release --workspace
+
+      - name: Install fastchess
+        run: |
+          git clone --depth 1 https://github.com/Disservin/fastchess.git /tmp/fastchess
+          make -C /tmp/fastchess -j2
+          echo /tmp/fastchess >> "$GITHUB_PATH"
+
+      - name: UCI Compliance
+        run: fastchess --compliance ./target/release/engine
+
+      - name: Run Deterministic Bench Twice
+        run: |
+          ./target/release/engine bench | tee bench_output.txt
+          ./target/release/engine bench | tee bench_output_second.txt
+          test "$(awk '{print $1}' bench_output.txt)" = "$(awk '{print $1}' bench_output_second.txt)"
+
+      - name: Smoke Lichess Puzzle Benchmark
+        run: |
+          ./target/release/bench run \
+            --engine ./target/release/engine \
+            --suite crates/bench/fixtures/smoke_100.csv \
+            --nodes 25000 \
+            --threads 2 \
+            --hash 16 \
+            --output smoke_results.json | tee smoke_report.md
+
+      - name: Upload Benchmark Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-bench-${{ github.sha }}
+          path: |
+            bench_output.txt
+            bench_output_second.txt
+            smoke_results.json
+            smoke_report.md
