@@ -19,6 +19,10 @@ pub enum SearchLimit {
     Depth(u32),
     Nodes(u64),
     MoveTime(Duration),
+    Clock {
+        remaining: Duration,
+        increment: Duration,
+    },
     Infinite,
 }
 
@@ -59,14 +63,29 @@ pub fn search_with_callback<F>(
     limit: SearchLimit,
     stop: &AtomicBool,
     tt: &mut TranspositionTable,
+    callback: F,
+) -> SearchResult
+where
+    F: FnMut(SearchInfo<'_>),
+{
+    search_with_callback_at(position, limit, stop, tt, Instant::now(), callback)
+}
+
+/// Run a search whose clock started when the UCI `go` command was received.
+/// Setup work before the worker starts therefore consumes the same budget.
+pub fn search_with_callback_at<F>(
+    position: &Position,
+    limit: SearchLimit,
+    stop: &AtomicBool,
+    tt: &mut TranspositionTable,
+    started: Instant,
     mut callback: F,
 ) -> SearchResult
 where
     F: FnMut(SearchInfo<'_>),
 {
-    let started = Instant::now();
     let board = position.board();
-    let mut searcher = Searcher::new(limit, stop, tt);
+    let mut searcher = Searcher::new_at(limit, stop, tt, started);
     searcher.draw.set_history(position.history(), board.hash);
     let root_moves = legal_moves(&board, GenMode::All);
     let fallback = root_moves.iter().next().copied().unwrap_or(Move::NULL);
@@ -95,7 +114,7 @@ where
     };
 
     for depth in 1..=max_depth {
-        if searcher.aborted || searcher.time.soft_exceeded() {
+        if searcher.aborted || searcher.limits_exceeded() {
             break;
         }
         let score = searcher.negamax(&board, depth, 0, -INFINITY, INFINITY);
@@ -122,7 +141,7 @@ where
             nps,
             pv: best_pv.as_slice(),
         });
-        if best_score.is_mate() || searcher.time.soft_exceeded() {
+        if best_score.is_mate() || searcher.limits_exceeded() {
             break;
         }
     }
@@ -169,6 +188,61 @@ mod tests {
         let mut tt = TranspositionTable::new(1);
         let result = search(&Position::startpos(), SearchLimit::Infinite, &stop, &mut tt);
         assert_eq!(result.nodes, 0);
+        assert!(!result.best_move.is_null());
+    }
+
+    #[test]
+    fn receipt_start_is_used_by_the_complete_search_path() {
+        let position = Position::startpos();
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let mut callbacks = 0;
+        let result = search_with_callback_at(
+            &position,
+            SearchLimit::MoveTime(Duration::from_millis(50)),
+            &stop,
+            &mut tt,
+            Instant::now() - Duration::from_millis(100),
+            |_| callbacks += 1,
+        );
+        assert_eq!(result.depth, 0);
+        assert_eq!(result.nodes, 0);
+        assert_eq!(callbacks, 0);
+        assert!(result.time_ms >= 100);
+        assert!(!result.best_move.is_null());
+        assert!(
+            legal_moves(&position.board(), GenMode::All)
+                .as_slice()
+                .contains(&result.best_move)
+        );
+    }
+
+    #[test]
+    fn callback_stop_between_iterations_preserves_the_completed_result() {
+        let position = Position::startpos();
+        let baseline_stop = AtomicBool::new(false);
+        let mut baseline_tt = TranspositionTable::new(1);
+        let baseline = search(
+            &position,
+            SearchLimit::Depth(1),
+            &baseline_stop,
+            &mut baseline_tt,
+        );
+
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let mut callbacks = 0;
+        let result =
+            search_with_callback(&position, SearchLimit::Depth(4), &stop, &mut tt, |info| {
+                callbacks += 1;
+                assert_eq!(info.depth, 1);
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+        assert_eq!(callbacks, 1);
+        assert_eq!(result.depth, 1);
+        assert_eq!(result.nodes, baseline.nodes);
+        assert_eq!(result.best_move, baseline.best_move);
+        assert_eq!(result.pv, baseline.pv);
         assert!(!result.best_move.is_null());
     }
 

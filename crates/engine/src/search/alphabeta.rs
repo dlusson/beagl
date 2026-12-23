@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::board::Board;
 use crate::board::movegen::{GenMode, legal_moves};
@@ -69,14 +70,24 @@ pub struct Searcher<'a> {
 }
 
 impl<'a> Searcher<'a> {
+    #[cfg(test)]
     pub fn new(limit: SearchLimit, stop: &'a AtomicBool, tt: &'a mut TranspositionTable) -> Self {
+        Self::new_at(limit, stop, tt, Instant::now())
+    }
+
+    pub fn new_at(
+        limit: SearchLimit,
+        stop: &'a AtomicBool,
+        tt: &'a mut TranspositionTable,
+        started: Instant,
+    ) -> Self {
         let node_limit = match limit {
             SearchLimit::Nodes(nodes) => Some(nodes),
             _ => None,
         };
         Self {
             stop,
-            time: TimeManager::new(limit),
+            time: TimeManager::new_at(limit, started),
             node_limit,
             nodes: 0,
             seldepth: 0,
@@ -85,6 +96,13 @@ impl<'a> Searcher<'a> {
             tt,
             draw: DrawTracker::new(),
         }
+    }
+
+    pub(super) fn limits_exceeded(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+            || self.time.soft_exceeded()
+            || self.time.hard_exceeded()
+            || self.node_limit == Some(self.nodes)
     }
 
     pub(super) fn visit_node(&mut self, ply: usize) -> bool {
@@ -375,6 +393,19 @@ mod tests {
         let mut tt = TranspositionTable::new(1);
         let mut searcher = Searcher::new(SearchLimit::Depth(2), &stop, &mut tt);
         searcher.negamax(&board, 2, 0, -INFINITY, INFINITY);
+        let tt_hash = searcher.draw.tt_hash(&board, 0);
+        assert!(tt.probe(tt_hash).is_none());
+    }
+
+    #[test]
+    fn mid_search_node_abort_does_not_store_a_root_entry() {
+        let board = Board::startpos();
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(SearchLimit::Nodes(1), &stop, &mut tt);
+        searcher.negamax(&board, 2, 0, -INFINITY, INFINITY);
+        assert!(searcher.aborted);
+        assert_eq!(searcher.nodes, 1);
         let tt_hash = searcher.draw.tt_hash(&board, 0);
         assert!(tt.probe(tt_hash).is_none());
     }

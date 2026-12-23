@@ -2,11 +2,12 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::board::movegen::{GenMode, legal_moves};
 use crate::position::Position;
-use crate::search::{SearchInfo, SearchLimit, TranspositionTable, search_with_callback};
-use crate::types::{MATE_BOUND, MATE_SCORE, Move, Score};
+use crate::search::{SearchInfo, SearchLimit, TranspositionTable, search_with_callback_at};
+use crate::types::{Color, MATE_BOUND, MATE_SCORE, Move, Score};
 
 pub fn run_stdio() -> io::Result<()> {
     let stdin = io::stdin();
@@ -22,7 +23,7 @@ pub fn run_stdio() -> io::Result<()> {
 }
 
 struct UciState {
-    position: Position,
+    position: Arc<Position>,
     hash: u32,
     threads: u32,
     tt: Option<TranspositionTable>,
@@ -33,10 +34,10 @@ struct UciState {
 impl Default for UciState {
     fn default() -> Self {
         Self {
-            position: Position::startpos(),
+            position: Arc::new(Position::startpos()),
             hash: 16,
             threads: 1,
-            tt: None,
+            tt: Some(TranspositionTable::new(16)),
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
         }
@@ -57,19 +58,26 @@ impl UciState {
                 emit("option name Threads type spin default 1 min 1 max 128");
                 emit("uciok");
             }
-            "isready" => emit("readyok"),
+            "isready" => {
+                if self.worker.is_none() {
+                    self.ensure_tt();
+                }
+                emit("readyok");
+            }
             "setoption" => self.set_option(line),
             "ucinewgame" => {
                 self.stop_worker();
-                self.position = Position::startpos();
+                self.position = Arc::new(Position::startpos());
+                self.ensure_tt();
                 if let Some(tt) = self.tt.as_mut() {
                     tt.clear();
                 }
             }
             "position" => {
                 self.stop_worker();
+                self.ensure_tt();
                 match Position::from_uci(line) {
-                    Ok(position) => self.position = position,
+                    Ok(position) => self.position = Arc::new(position),
                     Err(error) => emit(&format!("info string error {error}")),
                 }
             }
@@ -82,6 +90,12 @@ impl UciState {
             _ => {}
         }
         true
+    }
+
+    fn ensure_tt(&mut self) {
+        if self.worker.is_none() && self.tt.is_none() {
+            self.tt = Some(TranspositionTable::new(self.hash));
+        }
     }
 
     fn set_option(&mut self, line: &str) {
@@ -98,10 +112,10 @@ impl UciState {
             .and_then(|value| value.parse::<u32>().ok());
         match (name, value) {
             ("hash", Some(value)) => {
-                let value = value.clamp(1, 4096);
-                if value != self.hash {
+                let value = clamp_hash(value);
+                if value != self.hash || self.tt.is_none() {
                     self.hash = value;
-                    self.tt = None;
+                    self.tt = Some(TranspositionTable::new(value));
                 }
             }
             ("threads", Some(value)) => self.threads = value.clamp(1, 128),
@@ -110,24 +124,34 @@ impl UciState {
     }
 
     fn start_search(&mut self, line: &str) {
+        // Start accounting before joining an old worker, parsing, or setting up
+        // the new thread. No TT allocation is permitted anywhere below here.
+        let started = Instant::now();
         self.stop_worker();
-        let limit = parse_go(line);
-        let position = self.position.clone();
+        let limit = parse_go(line, self.position.board().side_to_move);
+        let position = Arc::clone(&self.position);
         let _threads = self.threads;
-        let mut tt = self
-            .tt
-            .take()
-            .unwrap_or_else(|| TranspositionTable::new(self.hash));
+        let Some(mut tt) = self.tt.take() else {
+            // A prior worker panic must never trigger allocation after `go`.
+            // Return a legal move immediately; position/isready/ucinewgame can
+            // prepare a fresh table before the next search.
+            let best_move = first_legal_move(self.position.as_ref());
+            emit_best_move(best_move);
+            return;
+        };
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = Arc::clone(&stop);
         let worker_stop = Arc::clone(&stop);
         self.worker = Some(thread::spawn(move || {
-            let result = search_with_callback(&position, limit, &worker_stop, &mut tt, emit_info);
-            if result.best_move.is_null() {
-                emit("bestmove 0000");
-            } else {
-                emit(&format!("bestmove {}", result.best_move));
-            }
+            let result = search_with_callback_at(
+                &position,
+                limit,
+                &worker_stop,
+                &mut tt,
+                started,
+                emit_info,
+            );
+            emit_best_move(result.best_move);
             tt
         }));
     }
@@ -138,6 +162,8 @@ impl UciState {
             match worker.join() {
                 Ok(tt) => self.tt = Some(tt),
                 Err(_) => {
+                    // Deliberately do not allocate here: this recovery path can
+                    // be reached from the beginning of a subsequent `go`.
                     self.tt = None;
                     emit("info string search worker panicked");
                 }
@@ -187,44 +213,48 @@ fn format_pv(pv: &[Move]) -> String {
     text
 }
 
-fn parse_go(line: &str) -> SearchLimit {
-    let tokens: Vec<&str> = line.split_whitespace().skip(1).collect();
+fn clamp_hash(value: u32) -> u32 {
+    value.clamp(1, 4096)
+}
+
+fn parse_go(line: &str, side_to_move: Color) -> SearchLimit {
+    // Parse in place: `go` must not allocate a temporary token vector before
+    // the worker starts, especially under very small time controls.
+    let mut tokens = line.split_whitespace().skip(1);
     let mut depth = None;
     let mut nodes = None;
     let mut movetime = None;
     let mut wtime: Option<u64> = None;
     let mut btime: Option<u64> = None;
+    let mut winc: Option<u64> = None;
+    let mut binc: Option<u64> = None;
     let mut infinite = false;
-    let mut index = 0;
 
-    while index < tokens.len() {
-        match tokens[index] {
+    while let Some(token) = tokens.next() {
+        match token {
             "depth" => {
-                depth = tokens.get(index + 1).and_then(|value| value.parse().ok());
-                index += 2;
+                depth = tokens.next().and_then(|value| value.parse().ok());
             }
             "nodes" => {
-                nodes = tokens.get(index + 1).and_then(|value| value.parse().ok());
-                index += 2;
+                nodes = tokens.next().and_then(|value| value.parse().ok());
             }
             "movetime" => {
-                movetime = tokens.get(index + 1).and_then(|value| value.parse().ok());
-                index += 2;
+                movetime = tokens.next().and_then(|value| value.parse().ok());
             }
             "wtime" => {
-                wtime = tokens.get(index + 1).and_then(|value| value.parse().ok());
-                index += 2;
+                wtime = tokens.next().and_then(|value| value.parse().ok());
             }
             "btime" => {
-                btime = tokens.get(index + 1).and_then(|value| value.parse().ok());
-                index += 2;
+                btime = tokens.next().and_then(|value| value.parse().ok());
             }
-            "winc" | "binc" => index += 2,
-            "infinite" => {
-                infinite = true;
-                index += 1;
+            "winc" => {
+                winc = tokens.next().and_then(|value| value.parse().ok());
             }
-            _ => index += 1,
+            "binc" => {
+                binc = tokens.next().and_then(|value| value.parse().ok());
+            }
+            "infinite" => infinite = true,
+            _ => {}
         }
     }
 
@@ -237,9 +267,35 @@ fn parse_go(line: &str) -> SearchLimit {
     } else if let Some(movetime) = movetime {
         SearchLimit::MoveTime(Duration::from_millis(movetime))
     } else {
-        let remaining_ms = wtime.or(btime).unwrap_or(100);
-        let budget_ms = remaining_ms.saturating_div(10).clamp(1, 50);
-        SearchLimit::MoveTime(Duration::from_millis(budget_ms))
+        let (remaining, increment) = match side_to_move {
+            Color::White => (wtime, winc),
+            Color::Black => (btime, binc),
+        };
+        if let Some(remaining) = remaining {
+            SearchLimit::Clock {
+                remaining: Duration::from_millis(remaining),
+                increment: Duration::from_millis(increment.unwrap_or(0)),
+            }
+        } else {
+            SearchLimit::MoveTime(Duration::from_millis(10))
+        }
+    }
+}
+
+fn first_legal_move(position: &Position) -> Move {
+    let board = position.board();
+    legal_moves(&board, GenMode::All)
+        .iter()
+        .next()
+        .copied()
+        .unwrap_or(Move::NULL)
+}
+
+fn emit_best_move(best_move: Move) {
+    if best_move.is_null() {
+        emit("bestmove 0000");
+    } else {
+        emit(&format!("bestmove {best_move}"));
     }
 }
 
@@ -256,27 +312,49 @@ mod tests {
 
     #[test]
     fn parses_explicit_limits() {
-        assert_eq!(parse_go("go depth 7"), SearchLimit::Depth(7));
-        assert_eq!(parse_go("go nodes 12345"), SearchLimit::Nodes(12345));
+        assert_eq!(parse_go("go depth 7", Color::White), SearchLimit::Depth(7));
         assert_eq!(
-            parse_go("go movetime 25"),
+            parse_go("go nodes 12345", Color::White),
+            SearchLimit::Nodes(12345)
+        );
+        assert_eq!(
+            parse_go("go movetime 25", Color::White),
             SearchLimit::MoveTime(Duration::from_millis(25))
         );
-        assert_eq!(parse_go("go infinite"), SearchLimit::Infinite);
+        assert_eq!(parse_go("go infinite", Color::White), SearchLimit::Infinite);
     }
 
     #[test]
-    fn parses_time_control_and_ignores_unknown_tokens() {
+    fn parses_side_correct_time_controls_and_ignores_unknown_tokens() {
+        let line = "go wtime 1000 winc 100 btime 2000 binc 200";
         assert_eq!(
-            parse_go("go wtime 100 winc 100 btime 100 binc 100"),
-            SearchLimit::MoveTime(Duration::from_millis(10))
+            parse_go(line, Color::White),
+            SearchLimit::Clock {
+                remaining: Duration::from_millis(1_000),
+                increment: Duration::from_millis(100),
+            }
         );
         assert_eq!(
-            parse_go("go btime 100"),
-            SearchLimit::MoveTime(Duration::from_millis(10))
+            parse_go(line, Color::Black),
+            SearchLimit::Clock {
+                remaining: Duration::from_millis(2_000),
+                increment: Duration::from_millis(200),
+            }
         );
         assert_eq!(
-            parse_go("go futureoption value"),
+            parse_go("go btime 100", Color::White),
+            SearchLimit::MoveTime(Duration::from_millis(10)),
+            "the opponent's clock must not be used"
+        );
+        assert_eq!(
+            parse_go("go btime 100", Color::Black),
+            SearchLimit::Clock {
+                remaining: Duration::from_millis(100),
+                increment: Duration::ZERO,
+            }
+        );
+        assert_eq!(
+            parse_go("go futureoption value", Color::White),
             SearchLimit::MoveTime(Duration::from_millis(10))
         );
     }
@@ -291,26 +369,77 @@ mod tests {
     }
 
     #[test]
-    fn setoption_clamps_values() {
+    fn setoption_clamps_values_without_allocating_the_upper_bound() {
+        assert_eq!(clamp_hash(8192), 4096);
+        assert_eq!(clamp_hash(0), 1);
+
         let mut state = UciState::default();
-        state.set_option("setoption name Hash value 8192");
+        state.set_option("setoption name Hash value 0");
         state.set_option("setoption name Threads value 0");
-        assert_eq!(state.hash, 4096);
+        assert_eq!(state.hash, 1);
         assert_eq!(state.threads, 1);
-        assert!(state.tt.is_none(), "large Hash options must stay lazy");
+        assert_eq!(state.tt.as_ref().unwrap().memory_bytes(), 1024 * 1024);
     }
 
     #[test]
-    fn hash_resize_is_lazy_and_newgame_preserves_the_allocation() {
+    fn hash_resize_is_eager_and_newgame_preserves_the_allocation() {
         let mut state = UciState::default();
         state.set_option("setoption name Hash value 1");
-        state.tt = Some(TranspositionTable::new(1));
-        state.set_option("setoption name Hash value 2");
-        assert!(state.tt.is_none());
+        assert_eq!(state.tt.as_ref().unwrap().memory_bytes(), 1024 * 1024);
 
-        state.tt = Some(TranspositionTable::new(2));
+        state.set_option("setoption name Hash value 2");
+        assert_eq!(state.tt.as_ref().unwrap().memory_bytes(), 2 * 1024 * 1024);
         let len = state.tt.as_ref().unwrap().len();
         state.handle_line("ucinewgame");
         assert_eq!(state.tt.as_ref().unwrap().len(), len);
+    }
+
+    #[test]
+    fn panic_during_go_recovers_without_tt_allocation() {
+        // Mirror worker ownership: the table is inside the panicking worker,
+        // and start_search itself must perform the join(Err) recovery.
+        let mut state = UciState {
+            hash: 1,
+            tt: None,
+            worker: Some(thread::spawn(|| -> TranspositionTable {
+                panic!("intentional UCI recovery test panic");
+            })),
+            ..UciState::default()
+        };
+
+        state.start_search("go depth 1");
+        assert!(state.tt.is_none());
+        assert!(state.worker.is_none());
+
+        state.handle_line("isready");
+        assert_eq!(state.tt.as_ref().unwrap().memory_bytes(), 1024 * 1024);
+    }
+
+    #[test]
+    fn fallback_move_is_legal_or_null_for_terminal_positions() {
+        let position = Position::startpos();
+        let best_move = first_legal_move(&position);
+        assert!(!best_move.is_null());
+        assert!(
+            legal_moves(&position.board(), GenMode::All)
+                .as_slice()
+                .contains(&best_move)
+        );
+
+        let terminal = Position::from_uci("position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1").unwrap();
+        assert!(first_legal_move(&terminal).is_null());
+    }
+
+    #[test]
+    fn isready_does_not_allocate_while_a_worker_owns_the_tt() {
+        let mut state = UciState {
+            tt: None,
+            worker: Some(thread::spawn(|| TranspositionTable::new(1))),
+            ..UciState::default()
+        };
+        state.handle_line("isready");
+        assert!(state.tt.is_none());
+        state.stop_worker();
+        assert!(state.tt.is_some());
     }
 }
