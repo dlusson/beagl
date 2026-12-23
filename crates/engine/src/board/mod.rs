@@ -1,3 +1,5 @@
+pub mod attacks;
+mod magics;
 mod zobrist;
 
 use crate::types::{Bitboard, Color, Piece, PieceKind, Square};
@@ -75,6 +77,38 @@ impl Board {
         debug_assert_eq!(kings.count(), 1, "each side must have exactly one king");
         let mut squares = kings;
         squares.pop_lsb()
+    }
+
+    pub fn is_square_attacked(&self, square: Square, by_color: Color) -> bool {
+        let occupied = self.occupied();
+        if !(attacks::pawn_attacks(by_color.opposite(), square)
+            & self.piece_bb(by_color, PieceKind::Pawn))
+        .is_empty()
+        {
+            return true;
+        }
+        if !(attacks::knight_attacks(square) & self.piece_bb(by_color, PieceKind::Knight))
+            .is_empty()
+        {
+            return true;
+        }
+        if !(attacks::king_attacks(square) & self.piece_bb(by_color, PieceKind::King)).is_empty() {
+            return true;
+        }
+        let diagonal = attacks::bishop_attacks(square, occupied)
+            & (self.piece_bb(by_color, PieceKind::Bishop)
+                | self.piece_bb(by_color, PieceKind::Queen));
+        if !diagonal.is_empty() {
+            return true;
+        }
+        !(attacks::rook_attacks(square, occupied)
+            & (self.piece_bb(by_color, PieceKind::Rook)
+                | self.piece_bb(by_color, PieceKind::Queen)))
+        .is_empty()
+    }
+
+    pub fn in_check(&self, color: Color) -> bool {
+        self.is_square_attacked(self.king_square(color), color.opposite())
     }
 
     pub fn compute_hash_from_scratch(&self) -> u64 {
@@ -197,5 +231,22 @@ mod tests {
         assert_eq!(board.king_square(Color::White), Square::E1);
         assert_eq!(board.king_square(Color::Black), Square::E8);
         assert_eq!(board.hash, board.compute_hash_from_scratch());
+    }
+
+    #[test]
+    fn board_attack_queries_cover_leapers_and_sliders() {
+        let board = Board::startpos();
+        assert!(!board.in_check(Color::White));
+        assert!(!board.in_check(Color::Black));
+        assert!(board.is_square_attacked(Square::D3, Color::White));
+        assert!(board.is_square_attacked(Square::from_coords(5, 2), Color::White));
+        assert!(board.is_square_attacked(Square::D6, Color::Black));
+        assert!(!board.is_square_attacked(Square::E4, Color::White));
+
+        let rook_check = Board::from_fen("4k3/8/8/8/8/8/4r3/4K3 w - - 0 1").unwrap();
+        assert!(rook_check.in_check(Color::White));
+        assert!(!rook_check.in_check(Color::Black));
+        let bishop_check = Board::from_fen("4k3/8/8/8/8/2b5/8/4K3 w - - 0 1").unwrap();
+        assert!(bishop_check.in_check(Color::White));
     }
 }
