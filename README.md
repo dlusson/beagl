@@ -4,8 +4,8 @@ Beagl is a from-scratch Rust UCI chess engine developed through the verified CPU
 
 ## Current status
 
-- **Step 0 (in progress):** Cargo workspace, deterministic UCI/bench harness, puzzle runner, local match scripts, and GitHub Actions CI.
-- The current search is an explicit placeholder. Legal Copy-Make move generation arrives in Step 1; classical search arrives in Step 2.
+- **Step 0 (complete):** Cargo workspace, deterministic UCI/bench harness, puzzle runner, local match scripts, and GitHub Actions CI. Actions passes formatting, Clippy, 17 tests, release builds, all 40 UCI compliance checks, duplicate 40-node bench runs, and the 100-puzzle JSON/Markdown smoke benchmark.
+- **Step 1 (next):** Legal Copy-Make move generation, bitboards, FEN/Zobrist, Perft, and oracle fuzzing. The current search remains an explicit placeholder until then; classical search arrives in Step 2.
 
 ## Build and verify
 
