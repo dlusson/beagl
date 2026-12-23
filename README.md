@@ -4,8 +4,9 @@ Beagl is a from-scratch Rust UCI chess engine developed through the verified CPU
 
 ## Current status
 
-- **Step 0 (complete):** Cargo workspace, deterministic UCI/bench harness, puzzle runner, local match scripts, and GitHub Actions CI. Actions passes formatting, Clippy, 17 tests, release builds, all 40 UCI compliance checks, duplicate 40-node bench runs, and the 100-puzzle JSON/Markdown smoke benchmark.
-- **Step 1 (next):** Legal Copy-Make move generation, bitboards, FEN/Zobrist, Perft, and oracle fuzzing. The current search remains an explicit placeholder until then; classical search arrives in Step 2.
+- **Step 0 (complete):** Cargo workspace, deterministic UCI/bench harness, puzzle runner, local match scripts, and GitHub Actions CI. Actions passes formatting, Clippy, workspace tests, release builds, all 40 UCI compliance checks, duplicate 40-node bench runs, and the 100-puzzle JSON/Markdown smoke benchmark.
+- **Step 1 (complete):** Copy-Make bitboard/mailbox board, packed moves, verified magic attacks, legal All/Captures/Quiets generation, FEN/Zobrist, and Perft CLI. All six standard positions match at depths 1–6; 10,000 oracle games (1,908,864 plies) and 1,000 targeted positions pass with debug invariants; the hot-path allocation count is zero. Startpos depth 6 is 119,060,324 nodes at a recorded 20.70M NPS baseline. See `docs/experiments/step-01-verification.md` for profiles, oracle evidence, and specification resolutions.
+- **Step 2 (next):** Classical evaluation and search. The current search remains an explicit placeholder until then.
 
 ## Build and verify
 
@@ -16,6 +17,14 @@ cargo test --workspace
 cargo build --release --workspace
 ./target/release/engine bench
 fastchess --compliance ./target/release/engine
+```
+
+Workspace tests include the 10,000-game oracle fuzz, 1,000 targeted positions, and allocation counter. Deep Perft tests are opt-in because of their runtime:
+
+```bash
+cargo test -p engine --test perft standard_positions_depth_4 -- --ignored
+cargo test -p engine --test perft standard_positions_depth_5 -- --ignored
+cargo test --release -p engine --test perft standard_positions_depth_6 -- --ignored
 ```
 
 The engine binary is `target/release/engine`; the puzzle benchmark binary is `target/release/bench`.

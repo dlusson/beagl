@@ -36,6 +36,14 @@ jobs:
       - name: Build Release Binaries
         run: cargo build --release --workspace
 
+      - name: Deep Perft with Debug Invariants
+        run: |
+          cargo test -p engine --test perft standard_positions_depth_4 -- --ignored | tee perft-d4-debug.log
+          cargo test -p engine --test perft standard_positions_depth_5 -- --ignored | tee perft-d5-debug.log
+
+      - name: Deep Perft Release
+        run: cargo test --release -p engine --test perft standard_positions_depth_6 -- --ignored | tee perft-d6-release.log
+
       - name: Install fastchess
         run: |
           curl -fL --retry 3 -o /tmp/fastchess.tar https://github.com/Disservin/fastchess/releases/download/v1.8.3-alpha/fastchess-linux-x86-64.tar
@@ -72,3 +80,6 @@ jobs:
             bench_output_second.txt
             smoke_results.json
             smoke_report.md
+            perft-d4-debug.log
+            perft-d5-debug.log
+            perft-d6-release.log

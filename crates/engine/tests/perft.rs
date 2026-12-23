@@ -31,7 +31,7 @@ const STANDARD: &[Case] = &[
     Case {
         name: "position-5",
         fen: "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
-        // Depth 6 independently established with Stockfish 19; see results/step1-position5-d6-stockfish.log.
+        // Depth 6 independently established with Stockfish 19; see docs/experiments/step-01-verification.md.
         counts: &[44, 1_486, 62_379, 2_103_487, 89_941_194, 3_048_196_529],
     },
     Case {
@@ -44,8 +44,14 @@ const STANDARD: &[Case] = &[
 fn check(case: &Case, depth: usize) {
     let board = Board::from_fen(case.fen).unwrap();
     let expected = case.counts[depth - 1];
+    if depth >= 4 {
+        println!("running {} depth {depth} (expected {expected})", case.name);
+    }
     let actual = perft(&board, depth as u32);
     assert_eq!(actual, expected, "{} depth {depth}", case.name);
+    if depth >= 4 {
+        println!("passed {} depth {depth}: {actual} nodes", case.name);
+    }
 }
 
 #[test]

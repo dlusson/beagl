@@ -11,6 +11,16 @@ edition = "2024"
 version = "0.1.0"
 license = "MIT"
 
+[profile.dev]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
 [profile.release]
 opt-level = 3
 lto = "fat"
@@ -21,4 +31,6 @@ strip = "symbols"
 [profile.bench-debug]
 inherits = "release"
 debug = true
+debug-assertions = true
+overflow-checks = true
 strip = "none"
