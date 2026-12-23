@@ -5,8 +5,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::position::Position;
-use crate::search::{SearchLimit, search};
-use crate::types::MoveList;
+use crate::search::{SearchInfo, SearchLimit, search_with_callback};
+use crate::types::{MATE_BOUND, MATE_SCORE, Move, Score};
 
 pub fn run_stdio() -> io::Result<()> {
     let stdin = io::stdin();
@@ -107,16 +107,7 @@ impl UciState {
         self.stop = Arc::clone(&stop);
         let worker_stop = Arc::clone(&stop);
         self.worker = Some(thread::spawn(move || {
-            let result = search(&position, limit, &worker_stop);
-            let pv = format_pv(&result.pv);
-            let mut info = format!(
-                "info depth {} score cp {} nodes {} time {} nps {}",
-                result.depth, result.score_cp, result.nodes, result.time_ms, result.nps
-            );
-            if !pv.is_empty() {
-                info.push_str(&format!(" pv {pv}"));
-            }
-            emit(&info);
+            let result = search_with_callback(&position, limit, &worker_stop, emit_info);
             if result.best_move.is_null() {
                 emit("bestmove 0000");
             } else {
@@ -135,7 +126,36 @@ impl UciState {
     }
 }
 
-fn format_pv(pv: &MoveList) -> String {
+fn emit_info(info: SearchInfo<'_>) {
+    let pv = format_pv(info.pv);
+    let mut line = format!(
+        "info depth {} seldepth {} score {} nodes {} time {} nps {}",
+        info.depth,
+        info.seldepth,
+        format_score(info.score),
+        info.nodes,
+        info.time_ms,
+        info.nps
+    );
+    if !pv.is_empty() {
+        line.push_str(&format!(" pv {pv}"));
+    }
+    emit(&line);
+}
+
+fn format_score(score: Score) -> String {
+    if score.0 >= MATE_BOUND.0 {
+        let plies = MATE_SCORE.0 - score.0;
+        format!("mate {}", (plies + 1) / 2)
+    } else if score.0 <= -MATE_BOUND.0 {
+        let plies = score.0 + MATE_SCORE.0;
+        format!("mate -{}", (plies + 1) / 2)
+    } else {
+        format!("cp {}", score.0)
+    }
+}
+
+fn format_pv(pv: &[Move]) -> String {
     let mut text = String::new();
     for mv in pv {
         if !text.is_empty() {
@@ -238,6 +258,14 @@ mod tests {
             parse_go("go futureoption value"),
             SearchLimit::MoveTime(Duration::from_millis(10))
         );
+    }
+
+    #[test]
+    fn formats_cp_and_mate_scores() {
+        assert_eq!(format_score(Score(123)), "cp 123");
+        assert_eq!(format_score(Score(MATE_SCORE.0 - 1)), "mate 1");
+        assert_eq!(format_score(Score(MATE_SCORE.0 - 3)), "mate 2");
+        assert_eq!(format_score(Score(-MATE_SCORE.0 + 2)), "mate -1");
     }
 
     #[test]

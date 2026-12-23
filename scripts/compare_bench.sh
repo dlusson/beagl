@@ -3,7 +3,7 @@ set -euo pipefail
 
 BASE_REF="${1:?Usage: ./scripts/compare_bench.sh <base_ref> <candidate_ref> [depth]}"
 CANDIDATE_REF="${2:?Usage: ./scripts/compare_bench.sh <base_ref> <candidate_ref> [depth]}"
-DEPTH="${3:-1}"
+DEPTH="${3:-4}"
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 TMP=$(mktemp -d /tmp/beagl-bench-compare.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT

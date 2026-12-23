@@ -27,7 +27,7 @@ fn main() -> ExitCode {
                         return ExitCode::from(2);
                     }
                 },
-                None => 1,
+                None => 4,
             };
             let report = run_bench(depth);
             println!("{} nodes {} nps", report.nodes, report.nps);
