@@ -35,7 +35,7 @@ case "$MODE" in
     ;;
   ltc)
     TC_ARGS=(-each tc=40+0.4 option.Hash=64 option.Threads=1)
-    SPRT_ARGS=(-sprt elo0=0 elo1=5 alpha=0.05 beta=0.05 model=normalized)
+    SPRT_ARGS=(-sprt elo0=0 elo1=10 alpha=0.05 beta=0.05 model=normalized)
     ;;
   nodes)
     TC_ARGS=(-each nodes=50000 option.Hash=16 option.Threads=1)

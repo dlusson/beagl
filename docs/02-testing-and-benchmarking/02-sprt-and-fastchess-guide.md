@@ -33,7 +33,7 @@ fastchess   -engine cmd=./target/release/engine name="Candidate"   -engine cmd=.
 ### Profile B: LTC (Long Time Control) — Pruning, Scaling, NNUE & Final Validation
 Some aggressive pruning patches pass at `8+0.08` but **lose** at longer depths! Always run LTC for major pruning changes, time management, SMP, and new NNUE generations:
 ```bash
-fastchess   -engine cmd=./target/release/engine name="Candidate"   -engine cmd=./data/baselines/main name="Main"   -each tc=40+0.4 option.Hash=64 option.Threads=1   -openings file=data/books/UHO_Lichess_4852_v1.epd format=epd order=random   -repeat -rounds 20000 -concurrency $(nproc)   -resign movecount=3 score=600 twosided=true   -draw movenumber=40 movecount=8 score=15   -recover   -sprt elo0=0 elo1=5 alpha=0.05 beta=0.05 model=normalized
+fastchess   -engine cmd=./target/release/engine name="Candidate"   -engine cmd=./data/baselines/main name="Main"   -each tc=40+0.4 option.Hash=64 option.Threads=1   -openings file=data/books/UHO_Lichess_4852_v1.epd format=epd order=random   -repeat -rounds 20000 -concurrency $(nproc)   -resign movecount=3 score=600 twosided=true   -draw movenumber=40 movecount=8 score=15   -recover   -sprt elo0=0 elo1=10 alpha=0.05 beta=0.05 model=normalized
 ```
 
 ### Profile C: Simplification / Non-Regression Test (`[-10, 0]` or `[-5, 0]`)
