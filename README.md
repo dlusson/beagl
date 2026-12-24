@@ -6,7 +6,8 @@ Beagl is a from-scratch Rust UCI chess engine developed through the verified CPU
 
 - **Step 0 (complete):** Cargo workspace, deterministic UCI/bench harness, puzzle runner, local match scripts, and GitHub Actions CI. Actions passes formatting, Clippy, workspace tests, release builds, all 40 UCI compliance checks, duplicate 40-node bench runs, and the 100-puzzle JSON/Markdown smoke benchmark.
 - **Step 1 (complete):** Copy-Make bitboard/mailbox board, packed moves, verified magic attacks, legal All/Captures/Quiets generation, FEN/Zobrist, and Perft CLI. All six standard positions match at depths 1–6; 10,000 oracle games (1,908,864 plies) and 1,000 targeted positions pass with debug invariants; the hot-path allocation count is zero. Startpos depth 6 is 119,060,324 nodes at a recorded 20.70M NPS baseline. See `docs/experiments/step-01-verification.md` for profiles, oracle evidence, and specification resolutions.
-- **Step 2 (next):** Classical evaluation and search. The current search remains an explicit placeholder until then.
+- **Step 2 (complete):** Tapered PeSTO evaluation, iterative PVS and quiescence search, an eight-byte transposition table, draw/repetition detection, and reviewed clock management. The engine passes 40/40 UCI compliance checks, 1,000 bullet games with zero illegal moves or time forfeits, deterministic 1,641,869-node benches, and local SPRT gates. The 5,500-puzzle baseline at 100,000 nodes/move records 76.93% first-move and 60.80% full-solve accuracy with zero errors. See `docs/experiments/step-02-verification.md` for relative-strength evidence, shutdown reconciliation, and inconclusive-run caveats.
+- **Step 3 (next):** Modern move ordering and pruning, with each heuristic gated independently by local SPRT and long-time-control checks where required.
 
 ## Build and verify
 
