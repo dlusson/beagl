@@ -17,7 +17,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release --workspace
 ./target/release/engine bench
-fastchess --compliance ./target/release/engine
+./scripts/compliance.sh ./target/release/engine
 ```
 
 Workspace tests include the 10,000-game oracle fuzz, 1,000 targeted positions, and allocation counter. Deep Perft tests are opt-in because of their runtime:

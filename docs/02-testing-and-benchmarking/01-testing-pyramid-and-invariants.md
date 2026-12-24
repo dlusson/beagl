@@ -64,7 +64,7 @@ pub fn verify_invariants(&self) {
 ### Layer 3: The `bench` Determinism Contract & UCI Compliance
 - **`bench` command:** Searches 40 fixed positions at fixed depth (e.g., depth 10–12) with `Threads=1`, clearing TT between positions, printing `<nodes> nodes <nps> nps`.
   - **Rule for refactors / SIMD / speedups:** `nodes` MUST match `main` to the **exact single node** (`diff == 0`). If node count changes by even 1 node on a "refactor" PR, you accidentally changed search behavior—stop and find out why!
-- **UCI Compliance:** Run `fastchess --compliance ./target/release/engine` on every PR touching UCI or search.
+- **UCI Compliance:** Run `./scripts/compliance.sh ./target/release/engine` on every PR touching UCI or search. The wrapper requires exit 0, exactly 40 Passed lines, zero Failed lines, and one success marker; fastchess's exit status alone is insufficient.
 
 ### Layer 4: Lichess Puzzle Benchmark (`crates/bench`)
 - Fast tactical diagnostic tool (see `03-lichess-puzzle-benchmark-spec.md`).

@@ -53,7 +53,7 @@ jobs:
           /tmp/fastchess-bin/fastchess-linux-x86-64/fastchess --version
 
       - name: UCI Compliance
-        run: fastchess --compliance ./target/release/engine
+        run: ./scripts/compliance.sh ./target/release/engine
 
       - name: Run Deterministic Bench Twice
         run: |

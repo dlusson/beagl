@@ -17,7 +17,7 @@ Copy this file to `.github/pull_request_template.md`.
 - [ ] `cargo fmt --all -- --check` passed
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` passed
 - [ ] `cargo test --workspace` passed (all debug invariants, Perft, and `shakmaty` fuzzing green)
-- [ ] `fastchess --compliance ./target/release/engine` passed *(required if UCI or search changed)*
+- [ ] `./scripts/compliance.sh ./target/release/engine` passed with exit 0, exactly 40 Passed lines, zero Failed lines, and one success marker *(required if UCI or search changed)*
 
 ### 2. `bench` Comparison
 ```text
