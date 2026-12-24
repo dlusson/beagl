@@ -1,9 +1,10 @@
 use crate::board::Board;
 use crate::board::movegen::{GenMode, legal_moves};
-use crate::eval::{evaluate, piece_value};
+use crate::eval::evaluate;
 use crate::types::{DRAW_SCORE, INFINITY, Move, MoveList, PieceKind, Score};
 
-use super::alphabeta::{MAX_PLY, Searcher, move_to_front};
+use super::alphabeta::{MAX_PLY, Searcher};
+use super::ordering::{move_to_front, order_by_mvv_lva};
 
 fn is_qsearch_move(mv: Move) -> bool {
     mv.is_capture() || mv.promotion_kind() == Some(PieceKind::Queen)
@@ -17,39 +18,6 @@ fn retain_tactical_moves(moves: &mut MoveList) {
         }
     }
     *moves = filtered;
-}
-
-fn tactical_score(board: &Board, mv: Move) -> i32 {
-    let attacker = board
-        .piece_on(mv.from())
-        .map_or(0, |piece| piece_value(piece.kind()));
-    let victim = if mv.is_en_passant() {
-        piece_value(PieceKind::Pawn)
-    } else {
-        board
-            .piece_on(mv.to())
-            .map_or(0, |piece| piece_value(piece.kind()))
-    };
-    victim * 16 - attacker
-}
-
-/// Stable, allocation-free MVV-LVA ordering. Equal-scored moves retain their
-/// deterministic movegen order.
-fn order_by_mvv_lva(board: &Board, moves: &mut MoveList) {
-    for index in 1..moves.len() {
-        let mv = moves.as_slice()[index];
-        let score = tactical_score(board, mv);
-        let mut insertion = index;
-        while insertion > 0 {
-            let previous = moves.as_slice()[insertion - 1];
-            if tactical_score(board, previous) >= score {
-                break;
-            }
-            moves.as_mut_slice()[insertion] = previous;
-            insertion -= 1;
-        }
-        moves.as_mut_slice()[insertion] = mv;
-    }
 }
 
 impl<'a> Searcher<'a> {
@@ -139,7 +107,9 @@ impl<'a> Searcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::piece_value;
     use crate::search::TranspositionTable;
+    use crate::search::ordering::tactical_score;
     use crate::types::{Square, flag};
     use std::sync::atomic::AtomicBool;
 

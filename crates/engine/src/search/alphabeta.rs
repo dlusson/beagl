@@ -8,6 +8,9 @@ use crate::types::{DRAW_SCORE, INFINITY, Move, MoveList, Score};
 
 use super::SearchLimit;
 use super::draw::DrawTracker;
+use super::move_picker::{History, MovePicker, record_cutoff};
+use super::ordering::is_quiet;
+use super::params::KILLER_SLOTS;
 use super::time::TimeManager;
 use super::tt::{FLAG_EXACT, FLAG_LOWER, FLAG_UPPER, TTEntry, TranspositionTable, score_from_tt};
 
@@ -67,6 +70,8 @@ pub struct Searcher<'a> {
     pub(super) pv: PVTable,
     pub(super) tt: &'a mut TranspositionTable,
     pub(super) draw: DrawTracker<'a>,
+    history: History,
+    killers: [[Move; KILLER_SLOTS]; MAX_PLY],
 }
 
 impl<'a> Searcher<'a> {
@@ -95,6 +100,8 @@ impl<'a> Searcher<'a> {
             pv: PVTable::new(),
             tt,
             draw: DrawTracker::new(),
+            history: [[[0; 64]; 64]; 2],
+            killers: [[Move::NULL; KILLER_SLOTS]; MAX_PLY],
         }
     }
 
@@ -193,7 +200,7 @@ impl<'a> Searcher<'a> {
         }
         let preferred = self.pv.preferred(ply);
         self.pv.clear(ply);
-        let mut moves = legal_moves(board, GenMode::All);
+        let moves = legal_moves(board, GenMode::All);
         if moves.is_empty() {
             return if board.in_check(board.side_to_move) {
                 Score::mated_at(ply)
@@ -212,19 +219,19 @@ impl<'a> Searcher<'a> {
         {
             return score;
         }
-        move_to_front(&mut moves, preferred);
-        if let Some(tt_move) = entry
+        let tt_move = entry
             .map(|entry| entry.best_move)
-            .filter(|mv| !mv.is_null())
-        {
-            move_to_front(&mut moves, Some(tt_move));
-        }
-
+            .filter(|mv| !mv.is_null());
+        let mut picker = MovePicker::new(moves, tt_move, preferred, self.killers[ply]);
         let mut best_score = -INFINITY;
         let mut best_move = Move::NULL;
-        for (index, mv) in moves.iter().enumerate() {
-            let child = board.make_move(*mv);
-            let score = if index == 0 {
+        let mut earlier_quiets = MoveList::new();
+        let mut moves_searched = 0_usize;
+        let mut cutoff = false;
+
+        while let Some(mv) = picker.next(board, &self.history) {
+            let child = board.make_move(mv);
+            let score = if moves_searched == 0 {
                 self.negamax_child(&child, depth - 1, ply + 1, -beta, -alpha, pv_node)
             } else {
                 let child_beta = -alpha;
@@ -236,21 +243,45 @@ impl<'a> Searcher<'a> {
                 }
                 score
             };
+            moves_searched += 1;
             if self.aborted {
                 return DRAW_SCORE;
             }
-            if score > best_score {
+            if score > best_score || best_move.is_null() {
                 best_score = score;
-                best_move = *mv;
-                self.pv.record(ply, *mv);
+                best_move = mv;
+                self.pv.record(ply, mv);
             }
             if score > alpha {
                 alpha = score;
             }
             if alpha >= beta {
+                record_cutoff(
+                    &mut self.history,
+                    &mut self.killers[ply],
+                    board.side_to_move,
+                    depth,
+                    mv,
+                    &earlier_quiets,
+                );
+                cutoff = true;
                 break;
             }
+            if is_quiet(mv) {
+                // This is deliberately independent of picker stage: quiet moves
+                // emitted through TT, PV, killer, and ordinary quiet stages all
+                // receive malus when a later quiet cuts off this node.
+                earlier_quiets.push(mv);
+            }
         }
+        if !cutoff {
+            picker.assert_complete();
+            assert!(
+                moves_searched != 0,
+                "nonempty legal proof searched no moves"
+            );
+        }
+        assert!(!best_move.is_null(), "completed node has no best move");
 
         let flag = if best_score <= original_alpha {
             FLAG_UPPER
@@ -288,15 +319,6 @@ fn tt_cutoff(
         FLAG_LOWER if score >= beta => Some(score),
         FLAG_UPPER if score <= alpha => Some(score),
         _ => None,
-    }
-}
-
-pub(super) fn move_to_front(moves: &mut MoveList, preferred: Option<Move>) {
-    let Some(preferred) = preferred else {
-        return;
-    };
-    if let Some(index) = moves.iter().position(|mv| *mv == preferred) {
-        moves.as_mut_slice().swap(0, index);
     }
 }
 
@@ -403,11 +425,100 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut tt = TranspositionTable::new(1);
         let mut searcher = Searcher::new(SearchLimit::Nodes(1), &stop, &mut tt);
+        let history_before = searcher.history;
+        let killers_before = searcher.killers;
         searcher.negamax(&board, 2, 0, -INFINITY, INFINITY);
         assert!(searcher.aborted);
         assert_eq!(searcher.nodes, 1);
+        assert_eq!(searcher.history, history_before);
+        assert_eq!(searcher.killers, killers_before);
         let tt_hash = searcher.draw.tt_hash(&board, 0);
         assert!(tt.probe(tt_hash).is_none());
+    }
+
+    fn depth_one_move_score(board: &Board, mv: Move) -> Score {
+        let stop = AtomicBool::new(false);
+        let mut tt = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
+        searcher.draw.ensure_root(board, 0);
+        let child = board.make_move(mv);
+        // negamax_child already returns the score from the parent's perspective.
+        searcher.negamax_child(&child, 0, 1, -INFINITY, INFINITY, true)
+    }
+
+    #[test]
+    fn real_negamax_cutoff_updates_malus_bonus_killers_and_the_correct_color() {
+        for board in [
+            Board::startpos(),
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1").unwrap(),
+        ] {
+            let legal = legal_moves(&board, GenMode::All);
+            assert!(legal.iter().all(|mv| is_quiet(*mv)));
+            let scored: Vec<(Move, i16)> = legal
+                .iter()
+                .copied()
+                .map(|mv| (mv, depth_one_move_score(&board, mv).0))
+                .collect();
+            let low = *scored.iter().min_by_key(|entry| entry.1).unwrap();
+            let high = *scored.iter().max_by_key(|entry| entry.1).unwrap();
+            assert!(high.1 > low.1, "test position needs distinct move scores");
+            let beta = Score(low.1 + 1);
+
+            let stop = AtomicBool::new(false);
+            let mut tt = TranspositionTable::new(1);
+            let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
+            // With no tactical moves in these positions, killer1 is searched
+            // first and fails low; killer2 is searched second and cuts off.
+            searcher.killers[0] = [low.0, high.0];
+            let score = searcher.negamax(&board, 1, 0, -INFINITY, beta);
+            assert!(!searcher.aborted);
+            assert!(score >= beta);
+            assert_eq!(searcher.line(0).as_slice()[0], high.0);
+            assert_eq!(searcher.killers[0], [high.0, low.0]);
+
+            let color = board.side_to_move.index();
+            let other = board.side_to_move.opposite().index();
+            for (mv, expected) in [(low.0, -1), (high.0, 1)] {
+                let from = mv.from().index();
+                let to = mv.to().index();
+                assert_eq!(searcher.history[color][from][to], expected);
+                assert_eq!(searcher.history[other][from][to], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ordering_tables_are_not_reinitialized_between_iterations_and_reset_for_fresh_search() {
+        let board = Board::startpos();
+        let legal = legal_moves(&board, GenMode::All);
+        let sentinel = legal.as_slice()[0];
+        let stop = AtomicBool::new(false);
+        {
+            let mut tt = TranspositionTable::new(1);
+            let mut searcher = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
+            searcher.history[1][63][63] = 777;
+            searcher.killers[MAX_PLY - 1] = [sentinel, sentinel];
+            searcher.negamax(&board, 1, 0, -INFINITY, INFINITY);
+            searcher.negamax(&board, 2, 0, -INFINITY, INFINITY);
+            assert_eq!(searcher.history[1][63][63], 777);
+            assert_eq!(searcher.killers[MAX_PLY - 1], [sentinel, sentinel]);
+        }
+        {
+            let mut tt = TranspositionTable::new(1);
+            let fresh = Searcher::new(SearchLimit::Depth(1), &stop, &mut tt);
+            assert!(
+                fresh
+                    .history
+                    .iter()
+                    .all(|plane| plane.iter().all(|row| row.iter().all(|entry| *entry == 0)))
+            );
+            assert!(
+                fresh
+                    .killers
+                    .iter()
+                    .all(|slots| slots.iter().all(|mv| mv.is_null()))
+            );
+        }
     }
 
     #[test]

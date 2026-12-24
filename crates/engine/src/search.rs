@@ -7,6 +7,11 @@ use crate::types::{DRAW_SCORE, INFINITY, Move, MoveList, Score};
 
 mod alphabeta;
 mod draw;
+mod move_picker;
+#[cfg(test)]
+mod move_picker_tests;
+mod ordering;
+mod params;
 mod qsearch;
 mod time;
 mod tt;
@@ -349,37 +354,51 @@ mod tests {
     }
 
     #[test]
-    fn down_a_queen_the_engine_takes_shallow_perpetual_check() {
-        // Stockfish 19 also evaluates this KQ-vs-KR position as a draw and
-        // selects e1a1. The first and fifth positions in Beagl's PV are equal.
-        let position = Position::from_uci("position fen 8/8/1Q6/K7/7k/8/8/4r3 b - - 0 1").unwrap();
+    fn down_a_queen_the_engine_finds_an_exact_bare_kings_drawing_line() {
+        // Stockfish 19 also selects e1a1 and finds the same rook-for-queen
+        // drawing motif. Step 3.1 capture ordering changes the exact line from
+        // the old perpetual check to this bare-kings draw. The test proves the
+        // exact legal line and its final draw, not every possible defense.
+        let fen = "8/8/1Q6/K7/7k/8/8/4r3 b - - 0 1";
+        let position = Position::from_uci(&format!("position fen {fen}")).unwrap();
         assert!(evaluate(&position.board()) < DRAW_SCORE);
         let stop = AtomicBool::new(false);
         let mut tt = TranspositionTable::new(1);
         let result = search(&position, SearchLimit::Depth(5), &stop, &mut tt);
         assert_eq!(result.score, DRAW_SCORE);
         assert_eq!(result.best_move.to_string(), "e1a1");
-        let expected = ["e1a1", "a5b4", "a1b1", "b4a5", "b1a1"];
+        let expected = ["e1a1", "a5b4", "a1b1", "b4a5", "b1b6", "a5b6"];
         assert_eq!(result.pv.len(), expected.len());
         for (mv, expected) in result.pv.iter().zip(expected) {
             assert_eq!(mv.to_string(), expected);
         }
 
+        // Independently replay every exact PV move with shakmaty and require
+        // the claimed draw, rather than weakening the old line-specific test.
+        use shakmaty::uci::UciMove;
+        use shakmaty::{CastlingMode, EnPassantMode, Position as _, fen::Fen};
+        let mut oracle: shakmaty::Chess = fen
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
         let mut replay = position.board();
-        let mut repeated_hash = None;
-        for (index, mv) in result.pv.iter().enumerate() {
+        for mv in result.pv.iter() {
+            let uci = mv.to_string();
+            let oracle_moves = oracle.legal_moves();
+            let oracle_move = oracle_moves
+                .iter()
+                .copied()
+                .find(|candidate| UciMove::from_standard(*candidate).to_string() == uci)
+                .unwrap_or_else(|| panic!("oracle rejected PV move {uci}"));
             replay = replay.make_move(*mv);
-            if index == 0 {
-                repeated_hash = Some(replay.hash);
-            }
-            if index % 2 == 0 {
-                assert!(
-                    replay.in_check(replay.side_to_move),
-                    "black PV ply {index} ({mv}) must give check"
-                );
-            }
+            oracle.play_unchecked(oracle_move);
+            assert_eq!(
+                replay.to_fen(),
+                Fen::from_position(&oracle, EnPassantMode::Always).to_string()
+            );
         }
-        assert_eq!(replay.hash, repeated_hash.unwrap());
+        assert!(oracle.is_insufficient_material());
     }
 
     #[test]
