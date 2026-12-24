@@ -10,6 +10,8 @@ mod draw;
 mod qsearch;
 mod time;
 mod tt;
+#[cfg(test)]
+mod zero_depth_tests;
 
 use alphabeta::{MAX_PLY, Searcher};
 pub use tt::TranspositionTable;
@@ -146,9 +148,27 @@ where
         }
     }
 
+    // No iteration completed: report a truthful depth-zero static root score,
+    // preserving terminal and root-draw scores. This work is excluded from all
+    // completed-search paths and is included in the reported elapsed time.
+    if completed_depth == 0 && root_terminal.is_none() && !root_draw {
+        best_score = crate::eval::evaluate(&board);
+    }
+
     let elapsed = started.elapsed();
     let micros = elapsed.as_micros().max(1);
     let nps = ((u128::from(searcher.nodes) * 1_000_000) / micros).min(u128::from(u64::MAX)) as u64;
+    if completed_depth == 0 {
+        callback(SearchInfo {
+            depth: 0,
+            seldepth: searcher.seldepth,
+            score: best_score,
+            nodes: searcher.nodes,
+            time_ms: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
+            nps,
+            pv: best_pv.as_slice(),
+        });
+    }
     SearchResult {
         depth: completed_depth,
         seldepth: searcher.seldepth,
@@ -180,41 +200,6 @@ mod tests {
         assert_eq!(first.score, second.score);
         assert_eq!(first.pv, second.pv);
         assert!(first.nodes > 0);
-    }
-
-    #[test]
-    fn pre_set_stop_still_returns_a_legal_fallback() {
-        let stop = AtomicBool::new(true);
-        let mut tt = TranspositionTable::new(1);
-        let result = search(&Position::startpos(), SearchLimit::Infinite, &stop, &mut tt);
-        assert_eq!(result.nodes, 0);
-        assert!(!result.best_move.is_null());
-    }
-
-    #[test]
-    fn receipt_start_is_used_by_the_complete_search_path() {
-        let position = Position::startpos();
-        let stop = AtomicBool::new(false);
-        let mut tt = TranspositionTable::new(1);
-        let mut callbacks = 0;
-        let result = search_with_callback_at(
-            &position,
-            SearchLimit::MoveTime(Duration::from_millis(50)),
-            &stop,
-            &mut tt,
-            Instant::now() - Duration::from_millis(100),
-            |_| callbacks += 1,
-        );
-        assert_eq!(result.depth, 0);
-        assert_eq!(result.nodes, 0);
-        assert_eq!(callbacks, 0);
-        assert!(result.time_ms >= 100);
-        assert!(!result.best_move.is_null());
-        assert!(
-            legal_moves(&position.board(), GenMode::All)
-                .as_slice()
-                .contains(&result.best_move)
-        );
     }
 
     #[test]

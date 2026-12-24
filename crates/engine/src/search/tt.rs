@@ -79,6 +79,11 @@ impl TranspositionTable {
         self.entries.len() * size_of::<TTEntry>()
     }
 
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> Vec<TTEntry> {
+        self.entries.clone()
+    }
+
     fn index(&self, hash: u64) -> usize {
         (hash as usize) & (self.entries.len() - 1)
     }
