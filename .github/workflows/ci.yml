@@ -8,78 +8,332 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
 env:
   CARGO_TERM_COLOR: always
+  PYTHONDONTWRITEBYTECODE: 1
+  EXPECTED_SHA: ${{ github.sha }}
+  RUN_ID: ${{ github.run_id }}
+  RUN_ATTEMPT: ${{ github.run_attempt }}
+  EVENT_NAME: ${{ github.event_name }}
+  ARTIFACT_SUFFIX: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
-  verify:
+  quality:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Format & Clippy
+      - name: Verify exact checkout and run identity
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Unit Tests & Debug Invariants
-        run: cargo test --workspace
-
-      - name: Build Release Binaries
-        run: cargo build --release --workspace
-
-      - name: Deep Perft with Debug Invariants
+          mkdir -p "$RUNNER_TEMP/artifact"
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/metadata.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py metadata --job quality --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --event "$EVENT_NAME" --output "$RUNNER_TEMP/artifact/metadata.json"'
+      - name: Record cache identity
         run: |
-          cargo test -p engine --test perft standard_positions_depth_4 -- --ignored | tee perft-d4-debug.log
-          cargo test -p engine --test perft standard_positions_depth_5 -- --ignored | tee perft-d5-debug.log
-
-      - name: Deep Perft Release
-        run: cargo test --release -p engine --test perft standard_positions_depth_6 -- --ignored | tee perft-d6-release.log
-
-      - name: Install fastchess
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/cache-identity.exit" scripts/ci_run.sh 'rustc --version --verbose > "$RUNNER_TEMP/artifact/rustc-version.txt" && echo "RUSTC_DIGEST=$(sha256sum "$RUNNER_TEMP/artifact/rustc-version.txt" | awk "{print \$1}")" >> "$GITHUB_ENV"'
+      - id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-v1/quality/${{ runner.os }}-${{ runner.arch }}/${{ env.RUSTC_DIGEST }}/${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml') }}/${{ github.sha }}
+          restore-keys: |
+            ci-v1/quality/${{ runner.os }}-${{ runner.arch }}/${{ env.RUSTC_DIGEST }}/${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml') }}/
+      - name: Record cache state
         run: |
-          curl -fL --retry 3 -o /tmp/fastchess.tar https://github.com/Disservin/fastchess/releases/download/v1.8.3-alpha/fastchess-linux-x86-64.tar
-          mkdir -p /tmp/fastchess-bin
-          tar -xf /tmp/fastchess.tar -C /tmp/fastchess-bin fastchess-linux-x86-64/fastchess
-          echo /tmp/fastchess-bin/fastchess-linux-x86-64 >> "$GITHUB_PATH"
-          /tmp/fastchess-bin/fastchess-linux-x86-64/fastchess --version
-
-      - name: UCI Compliance
-        run: ./scripts/compliance.sh ./target/release/engine
-
-      - name: Run Deterministic Bench Twice
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/cache-state.exit" scripts/ci_run.sh 'printf "cache-hit=%s\n" "${{ steps.cache.outputs.cache-hit }}" > "$RUNNER_TEMP/artifact/cache-state.txt"'
+      - name: Format
         run: |
-          ./target/release/engine bench | tee bench_output.txt
-          ./target/release/engine bench | tee bench_output_second.txt
-          test "$(awk '{print $1}' bench_output.txt)" = "$(awk '{print $1}' bench_output_second.txt)"
-
-      - name: Smoke Lichess Puzzle Benchmark
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/fmt.exit" scripts/ci_run.sh 'cargo fmt --all -- --check 2>&1 | tee "$RUNNER_TEMP/artifact/fmt.log"'
+      - name: Clippy
         run: |
-          ./target/release/bench run \
-            --engine ./target/release/engine \
-            --suite crates/bench/fixtures/smoke_100.csv \
-            --nodes 25000 \
-            --threads 2 \
-            --hash 16 \
-            --output smoke_results.json | tee smoke_report.md
-
-      - name: Upload Benchmark Artifacts
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/clippy.exit" scripts/ci_run.sh 'cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/artifact/clippy.log"'
+      - name: Complete workspace tests
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/workspace.exit" scripts/ci_run.sh 'cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/artifact/workspace.log"'
+      - name: CI platform tests
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/python-tests.exit" scripts/ci_run.sh 'python3 -m unittest discover -s scripts/tests -p "test_ci*.py" -v 2>&1 | tee "$RUNNER_TEMP/artifact/python-tests.log"'
+      - name: Discover original Perft tests
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/perft-test-list.exit" scripts/ci_run.sh 'cargo test -p engine --test perft -- --list 2>&1 | tee "$RUNNER_TEMP/artifact/perft-test-list.txt"'
+      - name: Validate workspace and test discovery
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-workspace.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py workspace --log "$RUNNER_TEMP/artifact/workspace.log" --output "$RUNNER_TEMP/artifact/validation-workspace.json"'
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-test-list.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py test-list --log "$RUNNER_TEMP/artifact/perft-test-list.txt" --output "$RUNNER_TEMP/artifact/validation-test-list.json"'
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-python-tests.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py python-tests --log "$RUNNER_TEMP/artifact/python-tests.log" --output "$RUNNER_TEMP/artifact/validation-python-tests.json"'
+      - name: Manifest evidence
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/manifest.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py manifest --job quality --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --directory "$RUNNER_TEMP/artifact" --output "$RUNNER_TEMP/artifact/artifact-manifest.json"'
+      - name: Upload evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ci-bench-${{ github.sha }}
-          path: |
-            bench_output.txt
-            bench_output_second.txt
-            smoke_results.json
-            smoke_report.md
-            perft-d4-debug.log
-            perft-d5-debug.log
-            perft-d6-release.log
+          name: ci-quality-${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/artifact/*
+          if-no-files-found: error
+          retention-days: 14
+
+  debug-perft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify exact checkout and run identity
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifact"
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/metadata.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py metadata --job debug-perft --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --event "$EVENT_NAME" --output "$RUNNER_TEMP/artifact/metadata.json"'
+      - name: Record cache identity
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/cache-identity.exit" scripts/ci_run.sh 'rustc --version --verbose > "$RUNNER_TEMP/artifact/rustc-version.txt" && echo "RUSTC_DIGEST=$(sha256sum "$RUNNER_TEMP/artifact/rustc-version.txt" | awk "{print \$1}")" >> "$GITHUB_ENV"'
+      - id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-v1/debug-perft/${{ runner.os }}-${{ runner.arch }}/${{ env.RUSTC_DIGEST }}/${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml') }}/${{ github.sha }}
+          restore-keys: |
+            ci-v1/debug-perft/${{ runner.os }}-${{ runner.arch }}/${{ env.RUSTC_DIGEST }}/${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml') }}/
+      - name: Record cache state
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/cache-state.exit" scripts/ci_run.sh 'printf "cache-hit=%s\n" "${{ steps.cache.outputs.cache-hit }}" > "$RUNNER_TEMP/artifact/cache-state.txt"'
+      - name: Compile debug Perft harness
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/build.exit" scripts/ci_run.sh 'cargo test -p engine --test perft --no-run 2>&1 | tee "$RUNNER_TEMP/artifact/build.log"'
+      - name: Debug Perft depth 4
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/perft-d4.exit" scripts/ci_run.sh 'cargo test -p engine --test perft standard_positions_depth_4 -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/artifact/perft-d4.log"'
+      - name: Debug Perft depth 5
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/perft-d5.exit" scripts/ci_run.sh 'cargo test -p engine --test perft standard_positions_depth_5 -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/artifact/perft-d5.log"'
+      - name: Validate debug Perft evidence
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-d4.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py perft --depth 4 --log "$RUNNER_TEMP/artifact/perft-d4.log" --output "$RUNNER_TEMP/artifact/validation-d4.json"'
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-d5.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py perft --depth 5 --log "$RUNNER_TEMP/artifact/perft-d5.log" --output "$RUNNER_TEMP/artifact/validation-d5.json"'
+      - name: Manifest evidence
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/manifest.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py manifest --job debug-perft --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --directory "$RUNNER_TEMP/artifact" --output "$RUNNER_TEMP/artifact/artifact-manifest.json"'
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-debug-perft-${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/artifact/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify exact checkout and run identity
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifact"
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/metadata.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py metadata --job release-build --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --event "$EVENT_NAME" --output "$RUNNER_TEMP/artifact/metadata.json"'
+      - name: Record cache identity
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/cache-identity.exit" scripts/ci_run.sh 'rustc --version --verbose > "$RUNNER_TEMP/artifact/rustc-version.txt" && echo "RUSTC_DIGEST=$(sha256sum "$RUNNER_TEMP/artifact/rustc-version.txt" | awk "{print \$1}")" >> "$GITHUB_ENV"'
+      - id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-v1/release-build/${{ runner.os }}-${{ runner.arch }}/${{ env.RUSTC_DIGEST }}/${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml') }}/${{ github.sha }}
+          restore-keys: |
+            ci-v1/release-build/${{ runner.os }}-${{ runner.arch }}/${{ env.RUSTC_DIGEST }}/${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml') }}/
+      - name: Record cache state
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/cache-state.exit" scripts/ci_run.sh 'printf "cache-hit=%s\n" "${{ steps.cache.outputs.cache-hit }}" > "$RUNNER_TEMP/artifact/cache-state.txt"'
+      - name: Build release workspace
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/build.exit" scripts/ci_run.sh 'cargo build --release --workspace 2>&1 | tee "$RUNNER_TEMP/artifact/build.log"'
+      - name: Compile release Perft harness
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/perft-build.exit" scripts/ci_run.sh 'cargo test --release -p engine --test perft --no-run --message-format=json > "$RUNNER_TEMP/artifact/perft-build.jsonl" 2> "$RUNNER_TEMP/artifact/perft-build.stderr.log"'
+      - name: Identify release Perft harness
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-cargo-executable.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py cargo-executable --input "$RUNNER_TEMP/artifact/perft-build.jsonl" --target perft --output "$RUNNER_TEMP/artifact/validation-cargo-executable.json"'
+      - name: Package and hash release binaries
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/prepare-binaries.exit" scripts/ci_run.sh 'cp target/release/engine "$RUNNER_TEMP/artifact/engine" && cp target/release/bench "$RUNNER_TEMP/artifact/bench" && cp "$(jq -r ".details.executable" "$RUNNER_TEMP/artifact/validation-cargo-executable.json")" "$RUNNER_TEMP/artifact/perft-test" && chmod +x "$RUNNER_TEMP/artifact/engine" "$RUNNER_TEMP/artifact/bench" "$RUNNER_TEMP/artifact/perft-test" && cd "$RUNNER_TEMP/artifact" && sha256sum engine bench perft-test > SHA256SUMS'
+      - name: Verify packaged binary hashes
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-binaries.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py verify-hashes --directory "$RUNNER_TEMP/artifact" --manifest "$RUNNER_TEMP/artifact/SHA256SUMS" --output "$RUNNER_TEMP/artifact/validation-binaries.json"'
+      - name: Manifest evidence
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/manifest.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py manifest --job release-build --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --directory "$RUNNER_TEMP/artifact" --output "$RUNNER_TEMP/artifact/artifact-manifest.json"'
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-release-build-${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/artifact/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release-perft:
+    needs: release-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify exact checkout and run identity
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifact"
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/metadata.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py metadata --job release-perft --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --event "$EVENT_NAME" --output "$RUNNER_TEMP/artifact/metadata.json"'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-release-build-${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/release-build
+      - name: Verify producer binaries
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-producer.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py verify-hashes --directory "$RUNNER_TEMP/release-build" --manifest "$RUNNER_TEMP/release-build/SHA256SUMS" --output "$RUNNER_TEMP/artifact/validation-producer.json"'
+      - name: Record harness identity before execution
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/prepare.exit" scripts/ci_run.sh 'cp "$RUNNER_TEMP/release-build/SHA256SUMS" "$RUNNER_TEMP/artifact/producer-SHA256SUMS" && sha256sum "$RUNNER_TEMP/release-build/perft-test" > "$RUNNER_TEMP/artifact/perft-test-before.sha256" && chmod +x "$RUNNER_TEMP/release-build/perft-test"'
+      - name: Release Perft depth 6
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/perft-d6.exit" scripts/ci_run.sh '"$RUNNER_TEMP/release-build/perft-test" standard_positions_depth_6 --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/artifact/perft-d6.log"'
+      - name: Record harness identity after execution
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/after.exit" scripts/ci_run.sh 'sha256sum "$RUNNER_TEMP/release-build/perft-test" > "$RUNNER_TEMP/artifact/perft-test-after.sha256"'
+      - name: Validate release Perft evidence
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-d6.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py perft --depth 6 --log "$RUNNER_TEMP/artifact/perft-d6.log" --output "$RUNNER_TEMP/artifact/validation-d6.json"'
+      - name: Manifest evidence
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/manifest.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py manifest --job release-perft --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --directory "$RUNNER_TEMP/artifact" --output "$RUNNER_TEMP/artifact/artifact-manifest.json"'
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-release-perft-${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/artifact/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release-validation:
+    needs: release-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify exact checkout and run identity
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifact"
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/metadata.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py metadata --job release-validation --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --event "$EVENT_NAME" --output "$RUNNER_TEMP/artifact/metadata.json"'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-release-build-${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/release-build
+      - name: Verify producer binaries
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-producer.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py verify-hashes --directory "$RUNNER_TEMP/release-build" --manifest "$RUNNER_TEMP/release-build/SHA256SUMS" --output "$RUNNER_TEMP/artifact/validation-producer.json"'
+      - name: Record engine identity before execution
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/prepare.exit" scripts/ci_run.sh 'cp "$RUNNER_TEMP/release-build/SHA256SUMS" "$RUNNER_TEMP/artifact/producer-SHA256SUMS" && sha256sum "$RUNNER_TEMP/release-build/engine" > "$RUNNER_TEMP/artifact/engine-before.sha256" && sha256sum "$RUNNER_TEMP/release-build/bench" > "$RUNNER_TEMP/artifact/bench-before.sha256" && chmod +x "$RUNNER_TEMP/release-build/engine" "$RUNNER_TEMP/release-build/bench"'
+      - name: Install pinned Fastchess
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/fastchess-install.exit" scripts/ci_run.sh 'curl -fL --retry 3 -o "$RUNNER_TEMP/fastchess.tar" https://github.com/Disservin/fastchess/releases/download/v1.8.3-alpha/fastchess-linux-x86-64.tar && printf "%s  %s\n" "7ab4879eda78de88f210d87c04c65f9ea274d20e18d4f1745c6a3ddd8ef35d7e" "$RUNNER_TEMP/fastchess.tar" | sha256sum --check && printf "%s\n" "7ab4879eda78de88f210d87c04c65f9ea274d20e18d4f1745c6a3ddd8ef35d7e" > "$RUNNER_TEMP/artifact/fastchess-archive-sha256.txt" && mkdir -p "$RUNNER_TEMP/fastchess" && tar -xf "$RUNNER_TEMP/fastchess.tar" -C "$RUNNER_TEMP/fastchess" fastchess-linux-x86-64/fastchess && sha256sum "$RUNNER_TEMP/fastchess/fastchess-linux-x86-64/fastchess" > "$RUNNER_TEMP/artifact/fastchess-binary-sha256.txt" && "$RUNNER_TEMP/fastchess/fastchess-linux-x86-64/fastchess" --version > "$RUNNER_TEMP/artifact/fastchess-version.log"'
+      - name: Raw Fastchess compliance
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/fastchess-compliance.exit" scripts/ci_run.sh '"$RUNNER_TEMP/fastchess/fastchess-linux-x86-64/fastchess" --compliance "$RUNNER_TEMP/release-build/engine" 2>&1 | tee "$RUNNER_TEMP/artifact/fastchess-compliance.log"'
+      - name: Independent scripted compliance
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/script-compliance.exit" scripts/ci_run.sh 'FASTCHESS="$RUNNER_TEMP/fastchess/fastchess-linux-x86-64/fastchess" ./scripts/compliance.sh "$RUNNER_TEMP/release-build/engine" 2>&1 | tee "$RUNNER_TEMP/artifact/script-compliance.log"'
+      - name: Deterministic bench twice
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/bench.exit" scripts/ci_run.sh '"$RUNNER_TEMP/release-build/engine" bench 2>&1 | tee "$RUNNER_TEMP/artifact/bench_output.txt"'
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/bench-second.exit" scripts/ci_run.sh '"$RUNNER_TEMP/release-build/engine" bench 2>&1 | tee "$RUNNER_TEMP/artifact/bench_output_second.txt"'
+      - name: Frozen smoke puzzle suite
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/smoke.exit" scripts/ci_run.sh '"$RUNNER_TEMP/release-build/bench" run --engine "$RUNNER_TEMP/release-build/engine" --suite crates/bench/fixtures/smoke_100.csv --nodes 25000 --threads 2 --hash 16 --output "$RUNNER_TEMP/artifact/smoke_results.json" 2>&1 | tee "$RUNNER_TEMP/artifact/smoke_report.md"'
+      - name: Record engine identity after execution
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/after.exit" scripts/ci_run.sh 'sha256sum "$RUNNER_TEMP/release-build/engine" > "$RUNNER_TEMP/artifact/engine-after.sha256" && sha256sum "$RUNNER_TEMP/release-build/bench" > "$RUNNER_TEMP/artifact/bench-after.sha256"'
+      - name: Validate release evidence
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-fastchess.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py fastchess --version "$RUNNER_TEMP/artifact/fastchess-version.log" --binary-hash "$RUNNER_TEMP/artifact/fastchess-binary-sha256.txt" --archive-hash "$RUNNER_TEMP/artifact/fastchess-archive-sha256.txt" --output "$RUNNER_TEMP/artifact/validation-fastchess.json"'
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-compliance-raw.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py compliance --kind raw --log "$RUNNER_TEMP/artifact/fastchess-compliance.log" --output "$RUNNER_TEMP/artifact/validation-compliance-raw.json"'
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-compliance-script.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py compliance --kind script --log "$RUNNER_TEMP/artifact/script-compliance.log" --output "$RUNNER_TEMP/artifact/validation-compliance-script.json"'
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-bench.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py bench --log "$RUNNER_TEMP/artifact/bench_output.txt" --output "$RUNNER_TEMP/artifact/validation-bench.json"'
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-bench-second.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py bench --log "$RUNNER_TEMP/artifact/bench_output_second.txt" --output "$RUNNER_TEMP/artifact/validation-bench-second.json"'
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation-smoke.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py smoke --json "$RUNNER_TEMP/artifact/smoke_results.json" --report "$RUNNER_TEMP/artifact/smoke_report.md" --suite crates/bench/fixtures/smoke_100.csv --expected-sha "$EXPECTED_SHA" --output "$RUNNER_TEMP/artifact/validation-smoke.json"'
+      - name: Manifest evidence
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/manifest.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py manifest --job release-validation --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --directory "$RUNNER_TEMP/artifact" --output "$RUNNER_TEMP/artifact/artifact-manifest.json"'
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-release-validation-${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/artifact/*
+          if-no-files-found: error
+          retention-days: 14
+
+  ci-gate:
+    needs: [quality, debug-perft, release-build, release-perft, release-validation]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify exact checkout and run identity
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifact"
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/metadata.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py metadata --job ci-gate --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --event "$EVENT_NAME" --output "$RUNNER_TEMP/artifact/metadata.json"'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ci-*-${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/producers
+          merge-multiple: false
+      - name: Validate all producer evidence and needs results
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/validation.exit" scripts/ci_run.sh 'python3 scripts/ci_gate.py --producers "$RUNNER_TEMP/producers" --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --needs-json "$NEEDS_JSON" --suite crates/bench/fixtures/smoke_100.csv --output "$RUNNER_TEMP/artifact/validation.json"'
+      - name: Manifest gate evidence
+        run: |
+          CI_EXIT_FILE="$RUNNER_TEMP/artifact/manifest.exit" scripts/ci_run.sh 'python3 scripts/ci_validate.py manifest --job ci-gate --expected-sha "$EXPECTED_SHA" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --directory "$RUNNER_TEMP/artifact" --output "$RUNNER_TEMP/artifact/artifact-manifest.json"'
+      - name: Upload gate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-gate-${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/artifact/*
+          if-no-files-found: error
+          retention-days: 14
