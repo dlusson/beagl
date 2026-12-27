@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "protocol": "platform-first-phase-A",
+  "accepted_base": {
+    "commits": [
+      "bb8d1be78531a2a3369f596fa5c3c28a8c84fab5",
+      "65da4b78c204e3c8d339a52d8811faf4196aab9c"
+    ],
+    "engine_source_sha256": "45efe3a36e9aef5124c905bb8496559ccd412c9589701cce452b1441585f851b",
+    "binary_sha256": "e5f3e40f28da161977ccee3066a8b2c2add72aa809e7c6d2a33fe4cea431d945"
+  },
+  "approved_candidates": []
+}
