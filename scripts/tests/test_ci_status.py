@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+import urllib.request
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -244,6 +245,20 @@ class StatusTests(unittest.TestCase):
         clock = FakeClock()
         with self.assertRaises(status.ApiError):
             status.wait_for_green(client, SHA, RUN_ID, 5, 5, clock, clock.sleep)
+
+    def test_cross_origin_redirect_strips_authorization(self):
+        handler = status.SafeRedirectHandler()
+        request = urllib.request.Request(
+            "https://api.github.com/run",
+            headers={"Authorization": "Bearer secret", "X-Test": "kept"},
+        )
+        cross_origin = handler.redirect_request(request, None, 302, "Found", {}, "https://blob.core.windows.net/signed")
+        cross_headers = {key.lower(): value for key, value in cross_origin.headers.items()}
+        self.assertNotIn("authorization", cross_headers)
+        self.assertEqual(cross_headers["x-test"], "kept")
+        same_origin = handler.redirect_request(request, None, 302, "Found", {}, "https://api.github.com/other")
+        same_headers = {key.lower(): value for key, value in same_origin.headers.items()}
+        self.assertEqual(same_headers["authorization"], "Bearer secret")
 
     def test_pagination_follows_next_links(self):
         client = status.GitHubClient("owner/repo")

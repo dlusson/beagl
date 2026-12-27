@@ -68,11 +68,28 @@ def safe_zip_name(value: str) -> bool:
     return bool(value) and not path.is_absolute() and ".." not in path.parts and "\\" not in value
 
 
+def origin(url: str) -> tuple[str, str]:
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme.lower(), parsed.netloc.lower()
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and origin(req.full_url) != origin(newurl):
+            for header_map in (redirected.headers, redirected.unredirected_hdrs):
+                for key in list(header_map):
+                    if key.lower() == "authorization":
+                        del header_map[key]
+        return redirected
+
+
 class GitHubClient:
     def __init__(self, repo: str, base_url: str = "https://api.github.com", token: str | None = None):
         self.repo = repo
         self.base_url = base_url.rstrip("/")
         self.token = token
+        self.opener = urllib.request.build_opener(SafeRedirectHandler())
 
     def _request(self, path: str, params: dict | None = None) -> tuple[object, object]:
         url = path if path.startswith("http") else self.base_url + path
@@ -83,7 +100,7 @@ class GitHubClient:
             headers["Authorization"] = f"Bearer {self.token}"
         request = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with self.opener.open(request, timeout=30) as response:
                 return response.read(), response.headers
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as error:
             raise ApiError(f"GitHub request failed: {url}: {error}") from error
