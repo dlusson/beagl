@@ -144,7 +144,7 @@ def _reconstruct_tree(
         except (OSError, tarfile.TarError) as error:
             raise BenchError(f"could not extract provenance archive {archive}: {error}") from error
         _run(["git", "init", "--quiet"], cwd=source)
-        _run(["git", "-c", "core.autocrlf=false", "add", "-A"], cwd=source)
+        _run(["git", "-c", "core.autocrlf=false", "add", "--force", "-A"], cwd=source)
         actual_base = _run(["git", "write-tree"], cwd=source)
         if actual_base != base_tree:
             raise BenchError(
@@ -155,7 +155,7 @@ def _reconstruct_tree(
                 ["git", "apply", "--binary", "--whitespace=error", str(diff)],
                 cwd=source,
             )
-            _run(["git", "-c", "core.autocrlf=false", "add", "-A"], cwd=source)
+            _run(["git", "-c", "core.autocrlf=false", "add", "--force", "-A"], cwd=source)
         actual_candidate = _run(["git", "write-tree"], cwd=source)
         if actual_candidate != candidate_tree:
             raise BenchError(

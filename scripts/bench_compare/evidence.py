@@ -246,6 +246,7 @@ _HARNESS_TESTS = (
     "scripts/tests/test_review16_regressions.py",
     "scripts/tests/test_review17_regressions.py",
     "scripts/tests/test_review18_regressions.py",
+    "scripts/tests/test_review20_regressions.py",
     "scripts/tests/test_workflow.py",
 )
 _HARNESS_EXPLICIT = (
