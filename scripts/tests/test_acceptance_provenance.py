@@ -216,7 +216,7 @@ class CleanupTests(unittest.TestCase):
                         run_official(script, 4, 0.2, root / "official.log")
                     else:
                         run_uci_workload(
-                            script, "sha", [FEN], lambda _index: "go depth 1", 0.2,
+                            script, sha(script), [FEN], lambda _index: "go depth 1", 0.2,
                             root / "uci.transcript.log", root / "uci.stderr.log",
                         )
                 self.assertLess(time.monotonic() - started, 6.0)
@@ -242,7 +242,7 @@ class CleanupTests(unittest.TestCase):
             ):
                 with self.assertRaises(BenchError):
                     run_uci_workload(
-                        executable, "sha", [FEN], lambda _index: "go depth 1", 1.0,
+                        executable, sha(executable), [FEN], lambda _index: "go depth 1", 1.0,
                         root / "init.transcript.log", root / "init.stderr.log",
                     )
             self.assertEqual(len(created), 1)

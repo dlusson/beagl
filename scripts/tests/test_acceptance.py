@@ -88,7 +88,10 @@ class AcceptanceTests(unittest.TestCase):
         kind: str,
         manifest: Path,
     ) -> None:
-        with mock.patch.object(acceptance, "_trusted_manifest", return_value=manifest):
+        with (
+            mock.patch.object(acceptance, "_trusted_manifest", return_value=manifest),
+            mock.patch.object(acceptance, "ACCEPTANCE_MANIFEST_SHA256", sha(manifest)),
+        ):
             validate_acceptance_identities(config, identities, kind)
 
     def approval_entry(self, root: Path, binary: str) -> dict[str, object]:

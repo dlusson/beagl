@@ -53,8 +53,11 @@ class CompareConfig:
             raise BenchError("base provenance requires a base frozen binary")
         if self.candidate_provenance is not None and self.candidate_binary is None:
             raise BenchError("candidate provenance requires a candidate frozen binary")
-        if self.depth <= 0 or self.long_depth <= 0 or self.fixed_nodes <= 0:
-            raise BenchError("depths and fixed-node budget must be positive")
+        for label, depth in (("depth", self.depth), ("long_depth", self.long_depth)):
+            if type(depth) is not int or not 1 <= depth <= 0xFFFFFFFF:
+                raise BenchError(f"{label} must be an integer in 1..=4294967295 (engine u32)")
+        if type(self.fixed_nodes) is not int or not 1 <= self.fixed_nodes <= 0xFFFFFFFFFFFFFFFF:
+            raise BenchError("fixed-node budget must be an integer in 1..=18446744073709551615 (engine u64)")
         if self.samples <= 0 or self.samples % 2 or self.warmups < 0:
             raise BenchError("samples must be positive and even; warmups nonnegative")
         if self.bootstrap_resamples <= 0:

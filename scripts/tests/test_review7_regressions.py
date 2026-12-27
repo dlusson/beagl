@@ -33,7 +33,16 @@ def sha(path: Path) -> str:
 def pinned_manifest(root: Path, entries: list[dict[str, object]]) -> tuple[Path, str]:
     path = root / "trust/scripts/bench_compare/acceptance-v1.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"approved_candidates": entries}))
+    path.write_text(json.dumps({
+        "schema": 1,
+        "protocol": "platform-first-phase-A",
+        "accepted_base": {
+            "commits": ["0" * 40],
+            "engine_source_sha256": "0" * 64,
+            "binary_sha256": "0" * 64,
+        },
+        "approved_candidates": entries,
+    }))
     return path, sha(path)
 
 
@@ -196,7 +205,7 @@ class Review7CleanupTests(unittest.TestCase):
                     self.assertEqual(sample.nodes, 80)
                 else:
                     result = run_uci_workload(
-                        script, "sha", [FEN], lambda _index: "go depth 1", 2.0,
+                        script, sha(script), [FEN], lambda _index: "go depth 1", 2.0,
                         root / "uci.transcript.log", root / "uci.stderr.log",
                     )
                     self.assertEqual(len(result.positions), 1)

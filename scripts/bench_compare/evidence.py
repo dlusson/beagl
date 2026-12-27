@@ -216,6 +216,7 @@ _HARNESS_MODULES = (
     "scripts/bench_compare/__init__.py",
     "scripts/bench_compare/acceptance-v1.json",
     "scripts/bench_compare/acceptance.py",
+    "scripts/bench_compare/acceptance_manifest.py",
     "scripts/bench_compare/config.py",
     "scripts/bench_compare/core.py",
     "scripts/bench_compare/evidence.py",
@@ -225,6 +226,7 @@ _HARNESS_MODULES = (
     "scripts/bench_compare/process.py",
     "scripts/bench_compare/provenance.py",
     "scripts/bench_compare/report.py",
+    "scripts/bench_compare/rootdraw.py",
     "scripts/bench_compare/runner.py",
     "scripts/bench_compare/source.py",
     "scripts/bench_compare/stats.py",
@@ -247,6 +249,7 @@ _HARNESS_TESTS = (
     "scripts/tests/test_review17_regressions.py",
     "scripts/tests/test_review18_regressions.py",
     "scripts/tests/test_review20_regressions.py",
+    "scripts/tests/test_review21_regressions.py",
     "scripts/tests/test_workflow.py",
 )
 _HARNESS_EXPLICIT = (

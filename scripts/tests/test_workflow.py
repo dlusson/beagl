@@ -14,7 +14,7 @@ from test_bench_compare import ROOT, make_fake_engine
 import bench_compare.phases as phases
 import bench_compare.workflow as workflow
 from bench_compare.config import CompareConfig
-from bench_compare.core import BenchError, InconclusiveMeasurement
+from bench_compare.core import BenchError, InconclusiveMeasurement, sha256_file
 from bench_compare.identity import prepare_frozen
 from bench_compare.official import run_official
 from bench_compare.process import run_bounded
@@ -55,7 +55,7 @@ class WorkflowTests(unittest.TestCase):
                     with self.assertRaises(BenchError):
                         run_uci_workload(
                             executable,
-                            "sha",
+                            sha256_file(executable),
                             ["8/8/8/8/8/8/4K3/4k3 w - - 0 1"],
                             lambda _index: "go depth 1",
                             0.1,
@@ -119,7 +119,7 @@ class WorkflowTests(unittest.TestCase):
             calls: list[int] = []
             result = run_uci_workload(
                 executable,
-                "sha",
+                sha256_file(executable),
                 [(35, fen), (36, fen)],
                 lambda index: calls.append(index) or "go depth 1",
                 1.0,
@@ -239,7 +239,7 @@ class WorkflowTests(unittest.TestCase):
             fen = "8/8/8/8/8/8/4K3/4k3 w - - 0 1"
             indexed = [(35, fen)]
             reference = run_uci_workload(
-                base, "sha", indexed, lambda _index: "go depth 3", 1.0,
+                base, sha256_file(base), indexed, lambda _index: "go depth 3", 1.0,
                 root / "reference.transcript.log", root / "reference.stderr.log",
             )
             references = {"long": reference.positions, "official": reference.positions}

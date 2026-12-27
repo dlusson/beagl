@@ -34,6 +34,13 @@ def markdown_report(
             f"- Long primary-timing status: "
             f"{ {side: value['search_only_nps_status'] for side, value in semantic.get('long_timing', {}).items()} }"
         )
+        for side, value in semantic.get("long_timing", {}).items():
+            exemptions = value.get("timing_validity", {}).get("nps_exemptions", {})
+            if exemptions:
+                lines.append(
+                    f"- Primary long NPS root-draw exclusions ({side}): {exemptions}. "
+                    "They remain in semantic parity and total node counts."
+                )
     if config.semantic_only:
         lines.extend([
             "",
@@ -65,6 +72,7 @@ def markdown_report(
         "Frozen current-worktree fields without a manifest are provenance context, not source proof.",
         "Official `derived_reported_ns` is nodes * 1e9 / reported NPS; `external_minus_derived_ns` is approximate, not direct clear/parse measurement.",
         "Fixed-node checks do not measure actual total budget consumption.",
+        "Verified accepted-base executed-descriptor, canonical-capture root-draw exclusions affect only primary completed-search NPS; external/end-to-end metrics include all work and are not substitutes.",
         "The bootstrap interval is observational; a point-gate pass with an interval spanning 1 is inconclusive.",
         "",
         "## Reproduce",

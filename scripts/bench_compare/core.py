@@ -12,7 +12,6 @@ import stat
 from typing import Any, Iterable
 import uuid
 
-
 class BenchError(RuntimeError):
     """An input, process, parse, identity, or parity failure."""
 
@@ -218,6 +217,15 @@ class InfoReport:
     pv: tuple[str, ...]
     raw: str
 
+    def __post_init__(self) -> None:
+        integer_fields = ("depth", "seldepth", "score_value", "nodes", "time_ms", "nps")
+        if any(type(getattr(self, field)) is not int for field in integer_fields):
+            raise BenchError("InfoReport integer fields must use exact built-in int")
+        if type(self.score_kind) is not str or type(self.raw) is not str:
+            raise BenchError("InfoReport text fields must use exact built-in str")
+        if type(self.pv) is not tuple or any(type(move) is not str for move in self.pv):
+            raise BenchError("InfoReport PV must be a tuple of exact built-in str")
+
     def semantic(self) -> dict[str, Any]:
         return {
             "depth": self.depth,
@@ -267,6 +275,28 @@ class PositionResult:
     raw_lines: tuple[str, ...]
     commanded_go: str
 
+    def __post_init__(self) -> None:
+        if type(self.index) is not int:
+            raise BenchError("PositionResult index must use exact built-in int")
+        if any(
+            type(getattr(self, field)) is not int
+            for field in ("clear_wall_ns", "search_wall_ns")
+        ):
+            raise BenchError("PositionResult wall times must use exact built-in int")
+        if any(
+            type(getattr(self, field)) is not str
+            for field in ("fen", "bestmove", "commanded_go")
+        ):
+            raise BenchError("PositionResult text fields must use exact built-in str")
+        if type(self.reports) is not tuple or any(
+            type(report) is not InfoReport for report in self.reports
+        ):
+            raise BenchError("PositionResult reports must be a tuple of exact InfoReport")
+        if type(self.raw_lines) is not tuple or any(
+            type(line) is not str for line in self.raw_lines
+        ):
+            raise BenchError("PositionResult raw lines must be a tuple of exact built-in str")
+
     def semantic(self) -> dict[str, Any]:
         return {
             "index": self.index,
@@ -294,6 +324,68 @@ class PositionResult:
             "clear_wall_ns": self.clear_wall_ns,
             "search_wall_ns": self.search_wall_ns,
             "lines": list(self.raw_lines),
+        }
+
+    def canonical(self) -> dict[str, Any]:
+        """Return the single direct-attribute payload used for digest/classification."""
+        reports = [
+            {
+                "depth": report.depth,
+                "seldepth": report.seldepth,
+                "score_kind": report.score_kind,
+                "score_value": report.score_value,
+                "nodes": report.nodes,
+                "time_ms": report.time_ms,
+                "nps": report.nps,
+                "pv": list(report.pv),
+                "raw": report.raw,
+            }
+            for report in self.reports
+        ]
+        final = reports[-1] if reports else None
+        semantic = {
+            "index": self.index,
+            "fen": self.fen,
+            "reports": [
+                {
+                    "depth": report["depth"],
+                    "seldepth": report["seldepth"],
+                    "score": [report["score_kind"], report["score_value"]],
+                    "nodes": report["nodes"],
+                    "pv": list(report["pv"]),
+                }
+                for report in reports
+            ],
+            "bestmove": self.bestmove,
+        }
+        timing = {
+            "index": self.index,
+            "clear_wall_ns": self.clear_wall_ns,
+            "search_wall_ns": self.search_wall_ns,
+            "reported_final_time_ms": final["time_ms"] if final else None,
+            "reported_final_nodes": final["nodes"] if final else None,
+            "commanded_go": self.commanded_go,
+        }
+        raw = {
+            "index": self.index,
+            "fen": self.fen,
+            "commanded_go": self.commanded_go,
+            "clear_wall_ns": self.clear_wall_ns,
+            "search_wall_ns": self.search_wall_ns,
+            "lines": list(self.raw_lines),
+        }
+        return {
+            "index": self.index,
+            "fen": self.fen,
+            "commanded_go": self.commanded_go,
+            "bestmove": self.bestmove,
+            "clear_wall_ns": self.clear_wall_ns,
+            "search_wall_ns": self.search_wall_ns,
+            "raw_lines": list(self.raw_lines),
+            "reports": reports,
+            "semantic": semantic,
+            "timing": timing,
+            "raw": raw,
         }
 
 
@@ -390,7 +482,9 @@ def workload_timing(positions: Iterable[PositionResult]) -> dict[str, int]:
     items = list(positions)
     clear = sum(item.clear_wall_ns for item in items)
     external_search = sum(item.search_wall_ns for item in items)
-    reported_search = sum(item.reports[-1].time_ms * 1_000_000 for item in items if item.reports)
+    reported_search = sum(
+        item.reports[-1].time_ms * 1_000_000 for item in items if item.reports
+    )
     return {
         "clear_wall_ns": clear,
         "external_search_wall_ns": external_search,

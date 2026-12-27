@@ -67,6 +67,7 @@ def _run_workload(
         config.timeout_seconds,
         raw_dir / f"{side}.transcript.log",
         raw_dir / f"{side}.stderr.log",
+        config.root,
     )
     write_json(raw_dir / f"{side}.json", result.to_dict(include_raw=True))
     return result

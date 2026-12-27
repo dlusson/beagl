@@ -7,14 +7,15 @@ from pathlib import Path
 import re
 from typing import Any, Callable
 
+from .acceptance_manifest import (
+    ACCEPTANCE_MANIFEST_SHA256,
+    AcceptanceManifestError,
+    load_acceptance_manifest,
+)
 from .config import CompareConfig
 from .core import BenchError, sha256_file, write_json_nofollow as write_json
 from .identity import ExecutableIdentity
 
-
-ACCEPTANCE_MANIFEST_SHA256 = "b8cf4d81d45f090eecd84375c6cee295080a5f1b8d3bcf0f1b7b33f28e129784"
-_TOP_KEYS = {"schema", "protocol", "accepted_base", "approved_candidates"}
-_BASE_KEYS = {"commits", "engine_source_sha256", "binary_sha256"}
 _CANDIDATE_KEYS = {
     "engine_source_sha256",
     "commits",
@@ -75,24 +76,11 @@ def _trusted_manifest(root: Path) -> Path:
 
 def _load(path: Path) -> tuple[dict[str, Any], str]:
     try:
-        data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as error:
-        raise BenchError(f"could not read acceptance manifest {path}: {error}") from error
-    if not isinstance(data, dict) or set(data) != _TOP_KEYS:
-        raise BenchError("acceptance manifest top-level schema mismatch")
-    if type(data["schema"]) is not int or data["schema"] != 1:
-        raise BenchError("acceptance manifest schema must be integer 1")
-    if data["protocol"] != "platform-first-phase-A":
-        raise BenchError("acceptance manifest protocol mismatch")
-    base = data["accepted_base"]
-    if not isinstance(base, dict) or set(base) != _BASE_KEYS:
-        raise BenchError("acceptance accepted_base schema mismatch")
-    _git_list(base["commits"], "accepted_base.commits")
-    _sha256(base["engine_source_sha256"], "accepted_base.engine_source_sha256")
-    _sha256(base["binary_sha256"], "accepted_base.binary_sha256")
-    if not isinstance(data["approved_candidates"], list):
-        raise BenchError("accepted candidates must be a list")
-    return data, sha256_file(path)
+        return load_acceptance_manifest(
+            path, expected_sha256=ACCEPTANCE_MANIFEST_SHA256
+        )
+    except AcceptanceManifestError as error:
+        raise BenchError(str(error)) from error
 
 
 def _evidence_path(manifest: Path, value: Any, label: str) -> Path:
@@ -278,25 +266,20 @@ def verify_acceptance_evidence(output: Path, root: Path) -> None:
             errors.append(f"validation record {field} is missing or invalid")
         elif recorded_pin != ACCEPTANCE_MANIFEST_SHA256:
             errors.append(f"validation record pin mismatch: {field}")
-    try:
-        actual_manifest = sha256_file(manifest_path)
-        after["actual_manifest_sha256"] = actual_manifest
-        if actual_manifest != ACCEPTANCE_MANIFEST_SHA256:
-            errors.append("acceptance manifest hash mismatch")
-    except BaseException as error:
-        errors.append(f"acceptance manifest observation failed: {error}")
-
     approvals: list[Any] = []
     try:
-        manifest_data = json.loads(manifest_path.read_text())
-        if not isinstance(manifest_data, dict):
-            raise BenchError("acceptance manifest is not an object")
-        entries = manifest_data.get("approved_candidates")
-        if not isinstance(entries, list):
-            raise BenchError("acceptance approved_candidates is not a list")
-        approvals.extend(entries)
+        manifest_data, actual_manifest = load_acceptance_manifest(
+            manifest_path, expected_sha256=ACCEPTANCE_MANIFEST_SHA256
+        )
+        after["actual_manifest_sha256"] = actual_manifest
+        approvals.extend(manifest_data["approved_candidates"])
     except BaseException as error:
-        errors.append(f"acceptance manifest parse failed: {error}")
+        if (
+            isinstance(error, AcceptanceManifestError)
+            and error.actual_sha256 is not None
+        ):
+            after["actual_manifest_sha256"] = error.actual_sha256
+        errors.append(f"acceptance manifest observation failed: {error}")
 
     seen: set[str] = set()
     for approval in approvals:

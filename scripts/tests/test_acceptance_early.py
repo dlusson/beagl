@@ -165,7 +165,10 @@ class EarlyAcceptanceTests(unittest.TestCase):
                 acceptance_config(root, "second-evidence-failure"), root=trust_root
             )
             (root / "review.md").unlink()
-            with mock.patch.object(acceptance, "_trusted_manifest", return_value=trusted_manifest):
+            with (
+                mock.patch.object(acceptance, "_trusted_manifest", return_value=trusted_manifest),
+                mock.patch.object(acceptance, "ACCEPTANCE_MANIFEST_SHA256", sha(trusted_manifest)),
+            ):
                 with self.assertRaises(AcceptanceEvidenceError):
                     validate_acceptance_identities(
                         config, {"base": base, "candidate": candidate}, kind
@@ -174,8 +177,9 @@ class EarlyAcceptanceTests(unittest.TestCase):
             approval = record["candidate_approval"]
             self.assertTrue(Path(approval["reviewed_diff"]).is_absolute())
             self.assertTrue(Path(approval["review_evidence"]).is_absolute())
-            with self.assertRaises(BenchError):
-                verify_acceptance_evidence(config.output_dir, trust_root)
+            with mock.patch.object(acceptance, "ACCEPTANCE_MANIFEST_SHA256", sha(trusted_manifest)):
+                with self.assertRaises(BenchError):
+                    verify_acceptance_evidence(config.output_dir, trust_root)
             after = json.loads((config.output_dir / "acceptance-evidence-after.json").read_text())
             evidence = after["approval_evidence"]
             diff = evidence[str((root / "candidate.diff").resolve())]
