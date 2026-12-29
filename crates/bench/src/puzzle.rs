@@ -6,6 +6,7 @@ use csv::StringRecord;
 use shakmaty::uci::UciMove;
 use shakmaty::{CastlingMode, Chess, Position, fen::Fen};
 
+use crate::error::{ErrorKind, ErrorStage, StructuredError};
 use crate::uci::UciEngine;
 
 pub const BRACKETS: [&str; 11] = [
@@ -77,7 +78,11 @@ pub struct PuzzleOutcome {
     pub correct: usize,
     pub nps_total: u64,
     pub nps_count: usize,
-    pub error: Option<String>,
+    pub error: Option<StructuredError>,
+    /// Diagnostic only: which worker produced this outcome. Never semantic.
+    pub worker: Option<u32>,
+    /// Diagnostic only: wall time for this puzzle. Never semantic.
+    pub wall_ms: u64,
 }
 
 impl PuzzleOutcome {
@@ -93,6 +98,8 @@ impl PuzzleOutcome {
             nps_total: 0,
             nps_count: 0,
             error: None,
+            worker: None,
+            wall_ms: 0,
         }
     }
 }
@@ -147,6 +154,10 @@ pub fn run_puzzle(
     threads: u32,
 ) -> PuzzleOutcome {
     run_puzzle_inner(engine, puzzle, nodes, hash, threads).unwrap_or_else(|error| {
+        // Preserve the accepted base behavior: a hard error yields a fresh
+        // outcome carrying only the structured error. (Partial-outcome
+        // retention on mid-puzzle failure is owned by the separate lifecycle
+        // branch and is intentionally unchanged here.)
         let mut outcome = PuzzleOutcome::new(puzzle);
         outcome.error = Some(error);
         outcome
@@ -159,33 +170,61 @@ fn run_puzzle_inner(
     nodes: u64,
     hash: u32,
     threads: u32,
-) -> Result<PuzzleOutcome, String> {
-    engine
-        .new_game(hash, threads)
-        .map_err(|error| format!("UCI initialization failed: {error}"))?;
+) -> Result<PuzzleOutcome, StructuredError> {
+    engine.new_game(hash, threads).map_err(|error| {
+        StructuredError::new(
+            ErrorKind::UciIo,
+            ErrorStage::NewGame,
+            format!("UCI initialization failed: {error}"),
+        )
+    })?;
     let mut outcome = PuzzleOutcome::new(puzzle);
     let Some(first_move) = puzzle.moves.first() else {
-        return Err("puzzle has no moves".to_owned());
+        return Err(StructuredError::new(
+            ErrorKind::InvalidPuzzle,
+            ErrorStage::ApplyOpponentMove,
+            "puzzle has no moves",
+        ));
     };
-    let mut position = parse_position(&puzzle.fen)?;
-    position = play_uci(position, first_move)?;
+    let mut position = parse_position(&puzzle.fen).map_err(|message| {
+        StructuredError::new(ErrorKind::InvalidFen, ErrorStage::ParseFen, message)
+    })?;
+    position = play_uci(position, first_move).map_err(|message| {
+        StructuredError::new(
+            ErrorKind::IllegalMove,
+            ErrorStage::ApplyOpponentMove,
+            message,
+        )
+    })?;
     let mut line = vec![first_move.clone()];
     let mut index = 1_usize;
 
     while index < puzzle.moves.len() {
         let command = format!("position fen {} moves {}", puzzle.fen, line.join(" "));
-        engine
-            .command(&command)
-            .map_err(|error| format!("failed to send position: {error}"))?;
-        let search = engine
-            .go_nodes(nodes)
-            .map_err(|error| format!("search failed: {error}"))?;
+        engine.command(&command).map_err(|error| {
+            StructuredError::new(
+                ErrorKind::UciIo,
+                ErrorStage::SendPosition,
+                format!("failed to send position: {error}"),
+            )
+        })?;
+        let search = engine.go_nodes(nodes).map_err(|error| {
+            StructuredError::new(
+                ErrorKind::UciIo,
+                ErrorStage::Search,
+                format!("search failed: {error}"),
+            )
+        })?;
         if let Some(nps) = search.nps {
             outcome.nps_total = outcome.nps_total.saturating_add(nps);
             outcome.nps_count += 1;
         }
         let Some(best_move) = search.best_move else {
-            outcome.error = Some("engine returned no bestmove".to_owned());
+            outcome.error = Some(StructuredError::new(
+                ErrorKind::UciProtocol,
+                ErrorStage::ReadBestMove,
+                "engine returned no bestmove",
+            ));
             break;
         };
         outcome.tested += 1;
@@ -196,7 +235,13 @@ fn run_puzzle_inner(
             if index == 1 {
                 outcome.first_correct = true;
             }
-            position = play_uci(position, expected)?;
+            position = play_uci(position, expected).map_err(|message| {
+                StructuredError::new(
+                    ErrorKind::IllegalMove,
+                    ErrorStage::ApplyExpectedMove,
+                    message,
+                )
+            })?;
             line.push(expected.clone());
             index += 1;
             if index == puzzle.moves.len() {
@@ -204,7 +249,9 @@ fn run_puzzle_inner(
                 break;
             }
             let reply = puzzle.moves[index].clone();
-            position = play_uci(position, &reply)?;
+            position = play_uci(position, &reply).map_err(|message| {
+                StructuredError::new(ErrorKind::IllegalMove, ErrorStage::ApplyReply, message)
+            })?;
             line.push(reply);
             index += 1;
             continue;

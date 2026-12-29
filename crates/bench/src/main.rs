@@ -2,7 +2,8 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use bench::report::{Report, diff_json, diff_markdown};
+use bench::diff::{diff_json, diff_markdown};
+use bench::report::Report;
 use bench::{runner, suites};
 use clap::{Parser, Subcommand};
 
@@ -82,12 +83,15 @@ fn try_main() -> Result<(), Box<dyn Error>> {
         } => {
             let base = Report::read_json(&base)?;
             let candidate = Report::read_json(&candidate)?;
+            // A refused diff (incompatible budget/suite or mismatched PuzzleId
+            // sets) is a clean, explicit error exit — never a panic or a
+            // silently misleading diff.
             if markdown {
-                print!("{}", diff_markdown(&base, &candidate));
+                print!("{}", diff_markdown(&base, &candidate)?);
             } else {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&diff_json(&base, &candidate))?
+                    serde_json::to_string_pretty(&diff_json(&base, &candidate)?)?
                 );
             }
         }

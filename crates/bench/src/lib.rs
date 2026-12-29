@@ -1,5 +1,12 @@
+pub mod aggregate;
+pub mod atomic;
+pub mod diff;
+pub mod error;
+pub mod identity;
 pub mod puzzle;
+pub mod render;
 pub mod report;
 pub mod runner;
+pub mod schema;
 pub mod suites;
 pub mod uci;

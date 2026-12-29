@@ -1,30 +1,51 @@
-use std::collections::{BTreeMap, BTreeSet};
+//! Versioned puzzle report: internal representation, construction, and IO.
+//!
+//! The internal [`Report`] retains the legacy consumer-facing projection
+//! fields (`engine_name`, `git_sha`, `suite`, `budget`, `summary`,
+//! `by_bracket`, `by_theme`, `puzzle_results`, `errors`) alongside the new
+//! versioned identity objects and the rich per-PuzzleId [`PuzzleRecord`] map.
+//! Semantic outcome fields are cleanly separated from variable diagnostics
+//! (worker assignment, wall time, NPS) so parity checks never compare noise.
+
+use std::collections::BTreeMap;
 use std::error::Error;
-use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::aggregate::{RecordMetrics, checked_sum, ratio_u64, usize_to_u64};
+use crate::atomic::{PublishOps, SystemOps};
+// Re-exported to preserve the public `report::NumericOverflow` path used by
+// diff consumers and tests after the move into `aggregate`.
+pub use crate::aggregate::NumericOverflow;
+use crate::error::StructuredError;
+use crate::identity::{
+    EngineIdentity, HarnessIdentity, REPORT_SCHEMA, REPORT_SCHEMA_VERSION, SuiteIdentity,
+    WorkerIdentity, canonical_boolean_map_sha256,
+};
 use crate::puzzle::PuzzleOutcome;
+use crate::schema;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Budget {
     #[serde(rename = "type")]
     pub kind: String,
     pub value: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Bucket {
     pub solved: usize,
     pub total: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Summary {
     pub total_puzzles: usize,
     pub first_move_acc: f64,
@@ -34,8 +55,115 @@ pub struct Summary {
     pub total_wall_ms: u64,
 }
 
+/// Semantic (parity-relevant) projection of a per-puzzle outcome.
+///
+/// Diagnostic fields (worker, wall time, NPS, error) are deliberately excluded
+/// so that parity and diff comparisons never depend on scheduling or timing.
+/// `None` marks a field the source report did not record (legacy reports only
+/// recorded `full_solve`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemanticOutcome {
+    pub first_correct: Option<bool>,
+    pub full_solve: bool,
+    pub tested: Option<u64>,
+    pub correct: Option<u64>,
+}
+
+/// Deterministic per-PuzzleId outcome record.
+///
+/// `first_correct`/`tested`/`correct` are semantic and required (present) in
+/// schema v2; they are `None` only when the record was converted from a legacy
+/// report that did not record them. `full_solve` is always recorded. The
+/// remaining fields are diagnostics and never participate in parity checks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PuzzleRecord {
+    pub first_correct: Option<bool>,
+    pub full_solve: bool,
+    pub tested: Option<u64>,
+    pub correct: Option<u64>,
+    pub nps_total: Option<u64>,
+    pub nps_count: Option<u64>,
+    pub worker: Option<u32>,
+    pub wall_ms: Option<u64>,
+    pub error: Option<StructuredError>,
+}
+
+impl PuzzleRecord {
+    pub fn semantic(&self) -> SemanticOutcome {
+        SemanticOutcome {
+            first_correct: self.first_correct,
+            full_solve: self.full_solve,
+            tested: self.tested,
+            correct: self.correct,
+        }
+    }
+}
+
+/// Inputs needed to build a [`Report`] beyond the raw puzzle outcomes.
+pub struct ReportContext {
+    pub engine_name: String,
+    pub engine_identity: EngineIdentity,
+    pub harness_identity: HarnessIdentity,
+    pub suite_identity: SuiteIdentity,
+    pub suite: String,
+    pub budget: Budget,
+    pub worker_count: u32,
+    pub workers: Vec<WorkerIdentity>,
+    pub total_wall_ms: u64,
+}
+
+#[derive(Debug)]
+pub enum ReportError {
+    DuplicatePuzzleId(String),
+    NumericOverflow(NumericOverflow),
+}
+
+impl std::fmt::Display for ReportError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicatePuzzleId(id) => {
+                write!(formatter, "duplicate PuzzleId in outcomes: {id}")
+            }
+            Self::NumericOverflow(overflow) => write!(formatter, "{overflow}"),
+        }
+    }
+}
+
+impl Error for ReportError {}
+
+impl From<NumericOverflow> for ReportError {
+    fn from(overflow: NumericOverflow) -> Self {
+        Self::NumericOverflow(overflow)
+    }
+}
+
+/// A versioned puzzle report.
+///
+/// The legacy projection fields are derived from the same outcomes as the
+/// rich `puzzles` map. On strict (v2) decode, exactly these are validated
+/// against the records: the `puzzle_results` and `errors` projections, the
+/// derivable `summary` metrics (`total_puzzles`, `first_move_acc`,
+/// `full_solve_acc`, `move_acc`, `avg_nps`), and the run-path counter
+/// invariants (e.g. `correct <= tested`). The summary metrics are recomputed
+/// from the records via [`Report::record_metrics`] and compared with EXACT
+/// equality — integers round-trip exactly, and the f64 ratios round-trip
+/// bit-exactly because the bench crate enables serde_json's `float_roundtrip`
+/// feature (default parsing can drift ~1 ULP); each stored ratio must also be
+/// finite and within [0, 1].
+///
+/// `by_bracket`, `by_theme`, `worker_count`, and `summary.total_wall_ms` are
+/// **not** derivable from [`PuzzleRecord`] (rating, themes, worker assignment,
+/// and overall elapsed time are not stored there) and are **not**
+/// cross-validated; identity fields are evidence assertions, not projections.
+/// Diff headline metrics are computed from the per-ID records
+/// ([`Report::record_metrics`]), never from the stored `summary` projection.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Report {
+    pub schema: String,
+    pub schema_version: u32,
+    // Legacy consumer-facing projections (retained deliberately).
     pub engine_name: String,
     pub git_sha: String,
     pub timestamp_utc: String,
@@ -45,51 +173,53 @@ pub struct Report {
     pub by_bracket: BTreeMap<String, Bucket>,
     pub by_theme: BTreeMap<String, Bucket>,
     pub puzzle_results: BTreeMap<String, bool>,
-    #[serde(default)]
     pub errors: BTreeMap<String, String>,
+    // Versioned identities and rich per-ID outcomes.
+    pub engine_identity: EngineIdentity,
+    pub harness_identity: HarnessIdentity,
+    pub suite_identity: SuiteIdentity,
+    pub worker_count: u32,
+    pub workers: Vec<WorkerIdentity>,
+    pub puzzles: BTreeMap<String, PuzzleRecord>,
 }
 
 impl Report {
-    pub fn new(
-        engine_name: String,
-        suite: String,
-        nodes: u64,
-        mut outcomes: Vec<PuzzleOutcome>,
-        total_wall_ms: u64,
-    ) -> Self {
+    /// Build a report from raw outcomes, rejecting duplicate PuzzleIds instead
+    /// of silently overwriting them.
+    pub fn new(context: ReportContext, outcomes: Vec<PuzzleOutcome>) -> Result<Self, ReportError> {
+        let mut outcomes = outcomes;
         outcomes.sort_by(|left, right| left.id.cmp(&right.id));
-        let total_puzzles = outcomes.len();
-        let first_correct = outcomes
-            .iter()
-            .filter(|outcome| outcome.first_correct)
-            .count();
-        let full_solves = outcomes.iter().filter(|outcome| outcome.full_solve).count();
-        let tested = outcomes.iter().map(|outcome| outcome.tested).sum();
-        let correct = outcomes.iter().map(|outcome| outcome.correct).sum();
-        let nps_count: usize = outcomes.iter().map(|outcome| outcome.nps_count).sum();
-        let nps_total = outcomes.iter().fold(0_u64, |total, outcome| {
-            total.saturating_add(outcome.nps_total)
-        });
+        for pair in outcomes.windows(2) {
+            if pair[0].id == pair[1].id {
+                return Err(ReportError::DuplicatePuzzleId(pair[0].id.clone()));
+            }
+        }
 
-        let mut by_bracket = BTreeMap::new();
-        let mut by_theme = BTreeMap::new();
+        let total_puzzles = outcomes.len();
+        let total_u64 = total_puzzles as u64;
+        let first_correct = outcomes.iter().filter(|o| o.first_correct).count() as u64;
+        let full_solves = outcomes.iter().filter(|o| o.full_solve).count() as u64;
+        // Checked aggregates: fail closed with a structured error on overflow
+        // instead of panicking (debug), wrapping (release), or saturating.
+        let tested = checked_sum("tested", outcomes.iter().map(|o| o.tested))?;
+        let correct = checked_sum("correct", outcomes.iter().map(|o| o.correct))?;
+        let nps_count = checked_sum("nps_count", outcomes.iter().map(|o| o.nps_count))?;
+        let nps_total = checked_sum("nps_total", outcomes.iter().map(|o| o.nps_total))?;
+
+        let mut by_bracket: BTreeMap<String, Bucket> = BTreeMap::new();
+        let mut by_theme: BTreeMap<String, Bucket> = BTreeMap::new();
         let mut puzzle_results = BTreeMap::new();
         let mut errors = BTreeMap::new();
+        let mut puzzles = BTreeMap::new();
         for outcome in &outcomes {
-            by_bracket
-                .entry(outcome_rated_bracket(outcome.rating))
-                .or_insert_with(Bucket::default)
-                .total += 1;
+            let bracket = outcome_rated_bracket(outcome.rating);
+            let bucket = by_bracket.entry(bracket).or_default();
+            bucket.total += 1;
             if outcome.full_solve {
-                by_bracket
-                    .entry(outcome_rated_bracket(outcome.rating))
-                    .or_insert_with(Bucket::default)
-                    .solved += 1;
+                bucket.solved += 1;
             }
             for theme in &outcome.themes {
-                let bucket = by_theme
-                    .entry(theme.clone())
-                    .or_insert_with(Bucket::default);
+                let bucket = by_theme.entry(theme.clone()).or_default();
                 bucket.total += 1;
                 if outcome.full_solve {
                     bucket.solved += 1;
@@ -97,210 +227,155 @@ impl Report {
             }
             puzzle_results.insert(outcome.id.clone(), outcome.full_solve);
             if let Some(error) = &outcome.error {
-                errors.insert(outcome.id.clone(), error.clone());
+                errors.insert(outcome.id.clone(), error.message.clone());
             }
+            puzzles.insert(
+                outcome.id.clone(),
+                PuzzleRecord {
+                    first_correct: Some(outcome.first_correct),
+                    full_solve: outcome.full_solve,
+                    tested: Some(usize_to_u64("tested", outcome.tested)?),
+                    correct: Some(usize_to_u64("correct", outcome.correct)?),
+                    nps_total: Some(outcome.nps_total),
+                    nps_count: Some(usize_to_u64("nps_count", outcome.nps_count)?),
+                    worker: outcome.worker,
+                    wall_ms: Some(outcome.wall_ms),
+                    error: outcome.error.clone(),
+                },
+            );
         }
 
-        Self {
-            engine_name,
-            git_sha: git_sha(),
-            timestamp_utc: OffsetDateTime::now_utc()
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| "unknown".to_owned()),
-            suite,
-            budget: Budget {
-                kind: "nodes".to_owned(),
-                value: nodes,
-            },
+        let git_sha = context.harness_identity.git.short_head.clone();
+        let timestamp_utc = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "unknown".to_owned());
+        Ok(Self {
+            schema: REPORT_SCHEMA.to_owned(),
+            schema_version: REPORT_SCHEMA_VERSION,
+            engine_name: context.engine_name,
+            git_sha,
+            timestamp_utc,
+            suite: context.suite,
+            budget: context.budget,
             summary: Summary {
                 total_puzzles,
-                first_move_acc: ratio(first_correct, total_puzzles),
-                full_solve_acc: ratio(full_solves, total_puzzles),
-                move_acc: ratio(correct, tested),
-                avg_nps: if nps_count == 0 {
-                    0
-                } else {
-                    nps_total / nps_count as u64
-                },
-                total_wall_ms,
+                first_move_acc: ratio_u64(first_correct, total_u64),
+                full_solve_acc: ratio_u64(full_solves, total_u64),
+                move_acc: ratio_u64(correct, tested),
+                // For u64, `checked_div` is `None` iff the divisor is zero
+                // (unsigned division cannot overflow), so `unwrap_or(0)`
+                // exactly implements the original "no NPS samples -> 0" rule.
+                avg_nps: nps_total.checked_div(nps_count).unwrap_or(0),
+                total_wall_ms: context.total_wall_ms,
             },
             by_bracket,
             by_theme,
             puzzle_results,
             errors,
-        }
+            engine_identity: context.engine_identity,
+            harness_identity: context.harness_identity,
+            suite_identity: context.suite_identity,
+            worker_count: context.worker_count,
+            workers: context.workers,
+            puzzles,
+        })
+    }
+
+    /// Canonical per-PuzzleId parity hash over the Boolean `full_solve` map,
+    /// reproducing the historical `json.dumps(sort_keys=True,
+    /// separators=(",", ":"))` SHA-256 used by CI parity checks.
+    pub fn canonical_puzzle_results_sha256(&self) -> String {
+        canonical_boolean_map_sha256(&self.puzzle_results)
+    }
+
+    /// Exact sorted PuzzleId set recorded by this report.
+    pub fn puzzle_ids(&self) -> std::collections::BTreeSet<String> {
+        self.puzzles.keys().cloned().collect()
+    }
+
+    /// Recompute aggregate metrics from the per-ID records. For reports built
+    /// by [`Report::new`] this exactly reproduces `summary`; both the diff
+    /// headline metrics and strict-decode validation rely on this instead of
+    /// trusting the stored `summary` projection. Absent per-record diagnostic
+    /// fields (e.g. NPS) contribute zero to the sums.
+    ///
+    /// All counter sums use checked arithmetic and return
+    /// [`NumericOverflow`] on overflow, so untrusted records fail closed with a
+    /// structured error instead of panicking, wrapping, saturating, or
+    /// truncating. Legacy records (absent `tested`/`correct`) yield `None`
+    /// for `move_acc` and skip those sums entirely.
+    pub fn record_metrics(&self) -> Result<RecordMetrics, NumericOverflow> {
+        let records: Vec<&PuzzleRecord> = self.puzzles.values().collect();
+        let total = records.len();
+        let total_u64 = total as u64;
+        let full_solve_count = records.iter().filter(|r| r.full_solve).count() as u64;
+        let first_move_acc = if records.iter().all(|r| r.first_correct.is_some()) {
+            let count = records
+                .iter()
+                .filter(|r| r.first_correct == Some(true))
+                .count() as u64;
+            Some(ratio_u64(count, total_u64))
+        } else {
+            None
+        };
+        let move_acc = if records
+            .iter()
+            .all(|r| r.tested.is_some() && r.correct.is_some())
+        {
+            let tested = checked_sum("tested", records.iter().map(|r| r.tested.unwrap_or(0)))?;
+            let correct = checked_sum("correct", records.iter().map(|r| r.correct.unwrap_or(0)))?;
+            Some(ratio_u64(correct, tested))
+        } else {
+            None
+        };
+        let nps_total = checked_sum(
+            "nps_total",
+            records.iter().map(|r| r.nps_total.unwrap_or(0)),
+        )?;
+        let nps_count = checked_sum(
+            "nps_count",
+            records.iter().map(|r| r.nps_count.unwrap_or(0)),
+        )?;
+        Ok(RecordMetrics {
+            total_puzzles: total,
+            first_move_acc,
+            full_solve_acc: ratio_u64(full_solve_count, total_u64),
+            move_acc,
+            // `checked_div` is `None` iff `nps_count == 0` (u64 division cannot
+            // overflow); `unwrap_or(0)` preserves the original no-samples rule.
+            avg_nps: nps_total.checked_div(nps_count).unwrap_or(0),
+        })
     }
 
     pub fn write_json(&self, path: &Path) -> Result<(), Box<dyn Error>> {
+        self.write_json_with_ops(path, &SystemOps)
+    }
+
+    /// Serialize and atomically publish via injectable operations.
+    pub fn write_json_with_ops(
+        &self,
+        path: &Path,
+        ops: &dyn PublishOps,
+    ) -> Result<(), Box<dyn Error>> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = File::create(path)?;
-        serde_json::to_writer_pretty(file, self)?;
+        crate::atomic::publish_with(path, ops, || serde_json::to_vec_pretty(self))?;
         Ok(())
     }
 
+    /// Read a report, auto-detecting the versioned (strict) or legacy path.
     pub fn read_json(path: &Path) -> Result<Self, Box<dyn Error>> {
-        Ok(serde_json::from_reader(File::open(path)?)?)
-    }
-
-    pub fn to_markdown(&self) -> String {
-        let mut output = String::new();
-        let _ = writeln!(output, "# Beagl puzzle benchmark: {}", self.suite);
-        let _ = writeln!(output);
-        let _ = writeln!(output, "- Engine: `{}`", self.engine_name);
-        let _ = writeln!(output, "- Git SHA: `{}`", self.git_sha);
-        let _ = writeln!(
-            output,
-            "- Budget: {} {}",
-            self.budget.value, self.budget.kind
-        );
-        let _ = writeln!(output);
-        let _ = writeln!(output, "| Metric | Value |");
-        let _ = writeln!(output, "|---|---:|");
-        let _ = writeln!(output, "| Puzzles | {} |", self.summary.total_puzzles);
-        let _ = writeln!(
-            output,
-            "| First-move accuracy | {:.2}% |",
-            percent(self.summary.first_move_acc)
-        );
-        let _ = writeln!(
-            output,
-            "| Full-solve accuracy | {:.2}% |",
-            percent(self.summary.full_solve_acc)
-        );
-        let _ = writeln!(
-            output,
-            "| Move accuracy | {:.2}% |",
-            percent(self.summary.move_acc)
-        );
-        let _ = writeln!(output, "| Average NPS | {} |", self.summary.avg_nps);
-        let _ = writeln!(
-            output,
-            "| Wall time (ms) | {} |",
-            self.summary.total_wall_ms
-        );
-        let _ = writeln!(output, "| Errors | {} |", self.errors.len());
-        let _ = writeln!(output);
-        let _ = writeln!(output, "## By rating bracket");
-        let _ = writeln!(output);
-        let _ = writeln!(output, "| Bracket | Solved | Total | Accuracy |");
-        let _ = writeln!(output, "|---|---:|---:|---:|");
-        for (name, bucket) in &self.by_bracket {
-            let _ = writeln!(
-                output,
-                "| {name} | {} | {} | {:.2}% |",
-                bucket.solved,
-                bucket.total,
-                percent(ratio(bucket.solved, bucket.total))
-            );
-        }
-        let _ = writeln!(output);
-        let _ = writeln!(output, "## By theme");
-        let _ = writeln!(output);
-        let _ = writeln!(output, "| Theme | Solved | Total | Accuracy |");
-        let _ = writeln!(output, "|---|---:|---:|---:|");
-        for (name, bucket) in &self.by_theme {
-            let _ = writeln!(
-                output,
-                "| {name} | {} | {} | {:.2}% |",
-                bucket.solved,
-                bucket.total,
-                percent(ratio(bucket.solved, bucket.total))
-            );
-        }
-        output
+        let text = fs::read_to_string(path)?;
+        Ok(schema::decode_report(&text)?)
     }
 }
 
-pub fn diff_markdown(base: &Report, candidate: &Report) -> String {
-    let mut output = String::new();
-    let _ = writeln!(output, "# Beagl puzzle benchmark diff");
-    let _ = writeln!(output);
-    let _ = writeln!(output, "| Metric | Base | Candidate | Delta (pp) |");
-    let _ = writeln!(output, "|---|---:|---:|---:|");
-    for (name, base_value, candidate_value) in [
-        (
-            "First-move accuracy",
-            base.summary.first_move_acc,
-            candidate.summary.first_move_acc,
-        ),
-        (
-            "Full-solve accuracy",
-            base.summary.full_solve_acc,
-            candidate.summary.full_solve_acc,
-        ),
-        (
-            "Move accuracy",
-            base.summary.move_acc,
-            candidate.summary.move_acc,
-        ),
-    ] {
-        let _ = writeln!(
-            output,
-            "| {name} | {:.2}% | {:.2}% | {:+.2} |",
-            percent(base_value),
-            percent(candidate_value),
-            (candidate_value - base_value) * 100.0
-        );
-    }
-    let (newly_solved, regressed) = changed_puzzles(base, candidate);
-    let _ = writeln!(output);
-    let _ = writeln!(output, "## Newly solved ({})", newly_solved.len());
-    for id in newly_solved {
-        let _ = writeln!(output, "- `{id}`");
-    }
-    let _ = writeln!(output);
-    let _ = writeln!(output, "## Regressed ({})", regressed.len());
-    for id in regressed {
-        let _ = writeln!(output, "- `{id}`");
-    }
-    output
-}
-
-pub fn diff_json(base: &Report, candidate: &Report) -> serde_json::Value {
-    let (newly_solved, regressed) = changed_puzzles(base, candidate);
-    serde_json::json!({
-        "base": base.git_sha,
-        "candidate": candidate.git_sha,
-        "first_move_delta_pp": (candidate.summary.first_move_acc - base.summary.first_move_acc) * 100.0,
-        "full_solve_delta_pp": (candidate.summary.full_solve_acc - base.summary.full_solve_acc) * 100.0,
-        "move_delta_pp": (candidate.summary.move_acc - base.summary.move_acc) * 100.0,
-        "newly_solved": newly_solved,
-        "regressed": regressed,
-    })
-}
-
-fn changed_puzzles(base: &Report, candidate: &Report) -> (BTreeSet<String>, BTreeSet<String>) {
-    let ids: BTreeSet<String> = base
-        .puzzle_results
-        .keys()
-        .chain(candidate.puzzle_results.keys())
-        .cloned()
-        .collect();
-    let mut newly_solved = BTreeSet::new();
-    let mut regressed = BTreeSet::new();
-    for id in ids {
-        let before = base.puzzle_results.get(&id).copied().unwrap_or(false);
-        let after = candidate.puzzle_results.get(&id).copied().unwrap_or(false);
-        match (before, after) {
-            (false, true) => {
-                newly_solved.insert(id);
-            }
-            (true, false) => {
-                regressed.insert(id);
-            }
-            _ => {}
-        }
-    }
-    (newly_solved, regressed)
-}
-
-fn outcome_rated_bracket(rating: u32) -> String {
+pub(crate) fn outcome_rated_bracket(rating: u32) -> String {
     crate::puzzle::bracket_for_rating(rating).to_owned()
 }
 
-fn ratio(part: usize, total: usize) -> f64 {
+pub(crate) fn ratio(part: usize, total: usize) -> f64 {
     if total == 0 {
         0.0
     } else {
@@ -308,17 +383,6 @@ fn ratio(part: usize, total: usize) -> f64 {
     }
 }
 
-fn percent(value: f64) -> f64 {
+pub(crate) fn percent(value: f64) -> f64 {
     value * 100.0
-}
-
-fn git_sha() -> String {
-    Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|sha| sha.trim().to_owned())
-        .unwrap_or_else(|| "unknown".to_owned())
 }
