@@ -1,6 +1,29 @@
-use std::io::{self, BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+//! Bounded direct-child UCI client (Linux, poll-based, no pump threads).
+//!
+//! Fresh minimal implementation per scope clarification 3: absolute
+//! deadlines across spawn/handshake/writes/reads/search/cleanup, exact
+//! control-line grammar, byte/line caps, an explicit Running/Reaped child
+//! state, bounded quit→kill→try_wait cleanup with observed-exit-status
+//! proof, post-reap pipe drain with `CleanupIncomplete` on held pipes, and
+//! structured errors. No detached spawn threads, no external guardian, no
+//! numeric-PID signaling, no pipe-inode attribution.
+//!
+//! Residuals (documented, not claimed solved): `Command::spawn` is not
+//! cancellable (a stuck kernel spawn is only detected after return);
+//! release `panic=abort` orphaning is not containable by this design;
+//! descendant containment beyond the direct child is explicitly out of
+//! scope and surfaces as `CleanupIncomplete`, never silent success.
+
+mod config;
+mod deadline;
+pub(crate) mod engine;
+mod error;
+mod pipe;
+
+pub use config::TimeoutConfig;
+pub use engine::UciEngine;
+pub use error::{EngineError, EngineErrors, ErrorKind, ErrorStage};
+pub use pipe::LINE_CAP;
 
 #[derive(Clone, Debug, Default)]
 pub struct SearchOutput {
@@ -8,108 +31,7 @@ pub struct SearchOutput {
     pub nps: Option<u64>,
 }
 
-pub struct UciEngine {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    pub name: String,
-}
-
-impl UciEngine {
-    pub fn new(path: &Path) -> io::Result<Self> {
-        let mut child = Command::new(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("engine stdin was not piped"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("engine stdout was not piped"))?;
-        let mut engine = Self {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout),
-            name: "unknown".to_owned(),
-        };
-        engine.command("uci")?;
-        loop {
-            let line = engine.read_line()?;
-            if let Some(name) = line.strip_prefix("id name ") {
-                engine.name = name.to_owned();
-            }
-            if line == "uciok" {
-                break;
-            }
-        }
-        Ok(engine)
-    }
-
-    pub fn new_game(&mut self, hash: u32, threads: u32) -> io::Result<()> {
-        self.command("ucinewgame")?;
-        self.command(&format!("setoption name Hash value {hash}"))?;
-        self.command(&format!("setoption name Threads value {threads}"))?;
-        self.command("isready")?;
-        self.read_until("readyok").map(|_| ())
-    }
-
-    pub fn command(&mut self, line: &str) -> io::Result<()> {
-        writeln!(self.stdin, "{line}")?;
-        self.stdin.flush()
-    }
-
-    pub fn go_nodes(&mut self, nodes: u64) -> io::Result<SearchOutput> {
-        self.command(&format!("go nodes {nodes}"))?;
-        let mut output = SearchOutput::default();
-        loop {
-            let line = self.read_line()?;
-            if line.starts_with("info ") {
-                output.nps = parse_nps(&line).or(output.nps);
-            }
-            if let Some(rest) = line.strip_prefix("bestmove ") {
-                output.best_move = rest.split_whitespace().next().map(str::to_owned);
-                return Ok(output);
-            }
-        }
-    }
-
-    fn read_until(&mut self, prefix: &str) -> io::Result<String> {
-        loop {
-            let line = self.read_line()?;
-            if line.starts_with(prefix) {
-                return Ok(line);
-            }
-        }
-    }
-
-    fn read_line(&mut self) -> io::Result<String> {
-        let mut line = String::new();
-        let bytes = self.stdout.read_line(&mut line)?;
-        if bytes == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "engine closed stdout",
-            ));
-        }
-        while line.ends_with(['\n', '\r']) {
-            line.pop();
-        }
-        Ok(line)
-    }
-}
-
-impl Drop for UciEngine {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn parse_nps(line: &str) -> Option<u64> {
+pub(crate) fn parse_nps(line: &str) -> Option<u64> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     tokens
         .iter()
@@ -126,5 +48,19 @@ mod tests {
     fn extracts_integer_nps() {
         assert_eq!(parse_nps("info depth 4 nps 12345 nodes 99"), Some(12345));
         assert_eq!(parse_nps("info depth 4 nodes 99"), None);
+    }
+
+    /// Non-Linux targets must refuse construction with a structured
+    /// `Unsupported` error BEFORE spawning anything (correction 4,
+    /// item 8c). Compiled out on Linux; executed only when a non-Linux
+    /// target is available (recorded as NOT RUN otherwise).
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_construction_refuses_with_structured_unsupported() {
+        let timeouts = TimeoutConfig::default();
+        let error = UciEngine::new(std::path::Path::new("/bin/false"), &timeouts)
+            .expect_err("non-Linux must refuse bounded construction");
+        assert_eq!(error.stage, ErrorStage::Spawn, "{error}");
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error}");
     }
 }

@@ -71,6 +71,7 @@ dependencies = [
  "clap",
  "csv",
  "engine",
+ "libc",
  "serde",
  "serde_json",
  "shakmaty",

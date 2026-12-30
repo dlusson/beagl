@@ -8,6 +8,9 @@ use shakmaty::{CastlingMode, Chess, Position, fen::Fen};
 
 use crate::uci::UciEngine;
 
+mod run;
+mod validate;
+
 pub const BRACKETS: [&str; 11] = [
     "1000-1199",
     "1200-1399",
@@ -81,7 +84,7 @@ pub struct PuzzleOutcome {
 }
 
 impl PuzzleOutcome {
-    fn new(puzzle: &Puzzle) -> Self {
+    pub(crate) fn new(puzzle: &Puzzle) -> Self {
         Self {
             id: puzzle.id.clone(),
             rating: puzzle.rating,
@@ -146,83 +149,29 @@ pub fn run_puzzle(
     hash: u32,
     threads: u32,
 ) -> PuzzleOutcome {
-    run_puzzle_inner(engine, puzzle, nodes, hash, threads).unwrap_or_else(|error| {
-        let mut outcome = PuzzleOutcome::new(puzzle);
-        outcome.error = Some(error);
-        outcome
-    })
+    match run::run_puzzle_detailed(engine, puzzle, nodes, hash, threads) {
+        Ok(outcome) => outcome,
+        // The partial outcome already carries the stringified error.
+        Err(failure) => failure.outcome,
+    }
 }
 
-fn run_puzzle_inner(
-    engine: &mut UciEngine,
-    puzzle: &Puzzle,
-    nodes: u64,
-    hash: u32,
-    threads: u32,
-) -> Result<PuzzleOutcome, String> {
-    engine
-        .new_game(hash, threads)
-        .map_err(|error| format!("UCI initialization failed: {error}"))?;
-    let mut outcome = PuzzleOutcome::new(puzzle);
-    let Some(first_move) = puzzle.moves.first() else {
-        return Err("puzzle has no moves".to_owned());
-    };
-    let mut position = parse_position(&puzzle.fen)?;
-    position = play_uci(position, first_move)?;
-    let mut line = vec![first_move.clone()];
-    let mut index = 1_usize;
+pub use run::PuzzleFailure;
+pub use run::run_puzzle_detailed;
 
-    while index < puzzle.moves.len() {
-        let command = format!("position fen {} moves {}", puzzle.fen, line.join(" "));
-        engine
-            .command(&command)
-            .map_err(|error| format!("failed to send position: {error}"))?;
-        let search = engine
-            .go_nodes(nodes)
-            .map_err(|error| format!("search failed: {error}"))?;
-        if let Some(nps) = search.nps {
-            outcome.nps_total = outcome.nps_total.saturating_add(nps);
-            outcome.nps_count += 1;
+/// Requires unique, nonempty PuzzleIds before any engine is spawned.
+/// (Whole-suite FEN/move prevalidation is deliberately NOT done here.)
+pub fn check_puzzle_ids(puzzles: &[Puzzle]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for puzzle in puzzles {
+        if puzzle.id.is_empty() {
+            return Err("suite contains an empty PuzzleId".to_owned());
         }
-        let Some(best_move) = search.best_move else {
-            outcome.error = Some("engine returned no bestmove".to_owned());
-            break;
-        };
-        outcome.tested += 1;
-        let expected = &puzzle.moves[index];
-
-        if best_move == *expected {
-            outcome.correct += 1;
-            if index == 1 {
-                outcome.first_correct = true;
-            }
-            position = play_uci(position, expected)?;
-            line.push(expected.clone());
-            index += 1;
-            if index == puzzle.moves.len() {
-                outcome.full_solve = true;
-                break;
-            }
-            let reply = puzzle.moves[index].clone();
-            position = play_uci(position, &reply)?;
-            line.push(reply);
-            index += 1;
-            continue;
+        if !seen.insert(puzzle.id.as_str()) {
+            return Err(format!("suite contains duplicate PuzzleId {:?}", puzzle.id));
         }
-
-        if let Ok(mate_position) = play_uci(position.clone(), &best_move)
-            && mate_position.is_checkmate()
-        {
-            outcome.correct += 1;
-            if index == 1 {
-                outcome.first_correct = true;
-            }
-            outcome.full_solve = true;
-        }
-        break;
     }
-
-    Ok(outcome)
+    Ok(())
 }
 
 fn field<'a>(record: &'a StringRecord, index: usize, name: &str) -> Result<&'a str, String> {
