@@ -19,23 +19,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::super::super::deadline::Deadline;
-use super::super::super::error::{EngineErrors, ErrorKind, ErrorStage};
+use super::super::super::error::{ErrorKind, ErrorStage};
 use super::super::cleanup::WaitOutcome;
 use super::super::{ChildState, CleanupOps, UciEngine};
 use super::{
     Counters, CountingOps, EPERM, ESRCH, expired_deadline, fast_timeouts, mock_engine, pid_alive,
-    real_ops, reap_via_std, sh_spawn, temp_script, wait_gone,
+    real_ops, reap_via_std, sh_spawn, signature, temp_script, wait_gone,
 };
-
-/// Structured comparison of two error collections: stage, kind, and
-/// message of every entry, in order.
-fn signature(errors: &EngineErrors) -> Vec<(ErrorStage, ErrorKind, String)> {
-    errors
-        .errors
-        .iter()
-        .map(|error| (error.stage, error.kind, error.message.clone()))
-        .collect()
-}
 
 /// Ops whose `try_wait` returns scripted results before delegating to
 /// the real child; `kill` always delegates (counted).

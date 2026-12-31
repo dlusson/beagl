@@ -12,18 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::super::super::error::{EngineErrors, ErrorKind, ErrorStage};
+use super::super::super::error::{EngineError, EngineErrors, ErrorKind, ErrorStage};
 use super::super::{ChildState, UciEngine};
-use super::{Counters, CountingOps, fast_timeouts, sh_spawn, temp_script, wait_gone};
-
-/// Structured comparison of two error collections: stage, kind, message.
-fn signature(errors: &EngineErrors) -> Vec<(ErrorStage, ErrorKind, String)> {
-    errors
-        .errors
-        .iter()
-        .map(|error| (error.stage, error.kind, error.message.clone()))
-        .collect()
-}
+use super::{Counters, CountingOps, fast_timeouts, sh_spawn, signature, temp_script, wait_gone};
 
 #[test]
 fn failed_quit_write_is_recorded_even_when_reap_is_confirmed() {
@@ -218,4 +209,173 @@ fn failed_quit_write_late_observation_records_write_error_and_late_timeout() {
     wait_gone(holder, Duration::from_secs(5), "holder natural exit");
     let _ = std::fs::remove_file(&script);
     let _ = std::fs::remove_file(&pidfile);
+}
+
+/// Nested terminal-result fixture (terminal-error evidence assignment 1,
+/// requirement 2): nonzero and distinct `partial_nps` values, four levels
+/// of recursive `secondaries`, and a second top-level error. A real
+/// shutdown cannot produce this shape (production cleanup errors never
+/// carry `partial_nps`), which is why the terminal test below injects it
+/// into the cfg(test)-visible `terminal_result` after an actual initial
+/// cleanup — documented fixture injection; no production behavior changes.
+fn nested_fixture() -> EngineErrors {
+    let level4 = EngineError::new(ErrorStage::Suite, ErrorKind::Protocol, "fixture L4");
+    let mut level3 = EngineError::new(ErrorStage::Worker, ErrorKind::Io, "fixture L3");
+    level3.partial_nps = Some(333);
+    level3.secondaries.push(level4);
+    let mut level2 = EngineError::new(ErrorStage::Search, ErrorKind::Protocol, "fixture L2");
+    level2.partial_nps = Some(222);
+    level2.secondaries.push(level3);
+    let mut level1 = EngineError::new(ErrorStage::Cleanup, ErrorKind::Timeout, "fixture L1");
+    level1.partial_nps = Some(444);
+    level1.secondaries.push(level2);
+    let mut primary = EngineError::new(
+        ErrorStage::Cleanup,
+        ErrorKind::CleanupIncomplete,
+        "fixture primary",
+    );
+    primary.partial_nps = Some(111);
+    primary.secondaries.push(level1);
+    let mut second = EngineError::new(ErrorStage::Ready, ErrorKind::Eof, "fixture second");
+    second.partial_nps = Some(555);
+    let mut errors = EngineErrors::new();
+    errors.push(primary);
+    errors.push(second);
+    errors
+}
+
+/// Asserts the fixture really contains the intended nested values before
+/// any comparison (assignment 1, requirement 3): distinct nonzero
+/// top-level `partial_nps`, four secondary levels, deepest level `None`.
+fn assert_nested_fixture_contents(errors: &EngineErrors) {
+    assert_eq!(errors.errors.len(), 2);
+    assert_eq!(errors.errors[0].partial_nps, Some(111));
+    assert_eq!(errors.errors[1].partial_nps, Some(555));
+    assert_ne!(errors.errors[0].partial_nps, errors.errors[1].partial_nps);
+    let level1 = &errors.errors[0].secondaries[0];
+    assert_eq!(level1.partial_nps, Some(444));
+    let level2 = &level1.secondaries[0];
+    assert_eq!(level2.partial_nps, Some(222));
+    let level3 = &level2.secondaries[0];
+    assert_eq!(level3.partial_nps, Some(333));
+    assert_eq!(level3.secondaries.len(), 1);
+    assert_eq!(level3.secondaries[0].partial_nps, None);
+    assert!(level3.secondaries[0].secondaries.is_empty());
+}
+
+#[test]
+fn repeated_shutdown_returns_identical_complete_nested_structure_without_new_signaling() {
+    // Assignment 1, requirement 2: an ACTUAL initial cleanup runs first
+    // (failed quit write -> real reap, cleaned=false); the nested fixture
+    // is then injected into the cfg(test)-visible `terminal_result`
+    // (documented fixture injection — a real shutdown never carries
+    // partial_nps, so only injection can exercise those fields). Two
+    // repeated shutdown() calls must return the identical COMPLETE
+    // recursive structure (stage/kind/message/partial_nps/secondaries at
+    // every level) and perform no new kill, try_wait, or write attempt.
+    let script = temp_script("#!/bin/sh\nread line\nprintf 'id name T\\nuciok\\n'\nexit 0\n");
+    let counters = Arc::new(Counters::default());
+    let ops = CountingOps::new(Arc::clone(&counters), None, None);
+    let spawn = |path: &Path| sh_spawn(path);
+    let mut engine = UciEngine::new_with(&script, &fast_timeouts(), Box::new(ops), &spawn)
+        .expect("handshake succeeds");
+    let pid = engine.child_id();
+    std::thread::sleep(Duration::from_millis(200)); // let the engine exit
+
+    // Actual initial cleanup: the quit write fails (EPIPE) and the direct
+    // try_wait confirms the real exit — a real reaped child, cleaned=false.
+    let initial = engine
+        .shutdown()
+        .expect_err("failed quit write must be recorded");
+    assert_eq!(initial.errors.len(), 1, "{initial}");
+    assert!(!engine.cleaned, "strict failed-quit-write=incomplete");
+    assert!(
+        matches!(engine.state, ChildState::Reaped(status) if status.success()),
+        "the real reap is retained"
+    );
+
+    // Documented fixture injection into the stored terminal result.
+    engine.terminal_result = Some(Err(nested_fixture()));
+    let injected = engine
+        .terminal_result
+        .as_ref()
+        .expect("terminal result recorded")
+        .as_ref()
+        .expect_err("fixture is an error");
+    assert_nested_fixture_contents(injected);
+    let fixture_signature = signature(injected);
+    assert_ne!(signature(&initial), fixture_signature);
+
+    // Two repeated shutdown() calls: identical complete structure, and no
+    // new kill, try_wait, or write attempt of any kind.
+    let kills_before = counters.kills.load(Ordering::SeqCst);
+    let waits_before = counters.waits.load(Ordering::SeqCst);
+    let writes_before = engine.write_attempts;
+    let first = engine
+        .shutdown()
+        .expect_err("terminal result must be returned");
+    let second = engine
+        .shutdown()
+        .expect_err("terminal result must be returned identically");
+    assert_eq!(signature(&first), fixture_signature);
+    assert_eq!(signature(&second), fixture_signature);
+    assert_eq!(signature(&second), signature(&first));
+    assert_eq!(counters.kills.load(Ordering::SeqCst), kills_before);
+    assert_eq!(counters.waits.load(Ordering::SeqCst), waits_before);
+    assert_eq!(engine.write_attempts, writes_before);
+    assert!(!engine.cleaned, "cleaned stays false");
+    assert!(
+        matches!(engine.state, ChildState::Reaped(status) if status.success()),
+        "the real reap is retained"
+    );
+
+    wait_gone(pid, Duration::from_secs(2), "fixture test real reap");
+    let _ = std::fs::remove_file(&script);
+}
+
+#[test]
+fn shared_signature_detects_partial_nps_and_recursive_secondaries_mutations() {
+    // Assignment 1, requirement 3: mutation controls proving the shared
+    // recursive comparison detects (a) a top-level partial_nps change,
+    // (b) a nested secondary partial_nps change, and (c) a recursive
+    // secondaries content or structure change. Test-helper mutation
+    // checks only — production behavior is not altered. A pure clone must
+    // compare EQUAL (control against vacuous inequality), and error
+    // ordering is part of the compared structure.
+    let original = nested_fixture();
+    assert_nested_fixture_contents(&original);
+    let baseline = signature(&original);
+
+    // Control: a pure clone compares EQUAL.
+    let cloned = original.clone();
+    assert_eq!(signature(&cloned), baseline);
+
+    // (a) Top-level partial_nps change.
+    let mut top_level = original.clone();
+    top_level.errors[0].partial_nps = Some(999);
+    assert_ne!(signature(&top_level), baseline);
+
+    // (b) Nested secondary partial_nps change (two levels deep).
+    let mut nested = original.clone();
+    let level2 = &mut nested.errors[0].secondaries[0].secondaries[0];
+    level2.partial_nps = Some(999);
+    assert_ne!(signature(&nested), baseline);
+
+    // (c1) Recursive secondaries CONTENT change (deepest message).
+    let mut content = original.clone();
+    let deepest = &mut content.errors[0].secondaries[0].secondaries[0].secondaries[0];
+    deepest.message = "mutated deep message".to_string();
+    assert_ne!(signature(&content), baseline);
+
+    // (c2) Recursive secondaries STRUCTURE change (deepest level removed).
+    let mut structure = original.clone();
+    structure.errors[0].secondaries[0].secondaries[0]
+        .secondaries
+        .pop();
+    assert_ne!(signature(&structure), baseline);
+
+    // (c3) Ordering change (top-level swap) — ordering is compared.
+    let mut ordering = original.clone();
+    ordering.errors.swap(0, 1);
+    assert_ne!(signature(&ordering), baseline);
 }

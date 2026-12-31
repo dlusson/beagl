@@ -21,7 +21,7 @@ mod terminal;
 use super::super::config::TimeoutConfig;
 use super::super::deadline::Deadline;
 use super::super::engine::{CleanupOps, UciEngine};
-use super::super::error::{ErrorKind, ErrorStage};
+use super::super::error::{EngineError, EngineErrors, ErrorKind, ErrorStage};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -210,6 +210,42 @@ impl CleanupOps for CountingOps {
             None => child.try_wait(),
         }
     }
+}
+
+/// Test-only COMPLETE recursive signature of one structured error
+/// (terminal-error evidence assignment 1): every `EngineError` field in
+/// declaration order — `stage`, `kind`, `message`, `partial_nps`, and the
+/// recursive `secondaries` with their own complete fields and ordering.
+/// Comparison traits are derived for this test representation ONLY; the
+/// production `EngineError`/`EngineErrors` types deliberately gain no
+/// `PartialEq` derive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ErrorSignature {
+    stage: ErrorStage,
+    kind: ErrorKind,
+    message: String,
+    partial_nps: Option<u64>,
+    secondaries: Vec<ErrorSignature>,
+}
+
+/// Builds the complete recursive signature of one error, preserving the
+/// secondary ordering at every level.
+pub(super) fn error_signature(error: &EngineError) -> ErrorSignature {
+    ErrorSignature {
+        stage: error.stage,
+        kind: error.kind,
+        message: error.message.clone(),
+        partial_nps: error.partial_nps,
+        secondaries: error.secondaries.iter().map(error_signature).collect(),
+    }
+}
+
+/// Complete recursive signature of an error collection, preserving the
+/// original ordering. Shared by failed_quit.rs, terminal.rs, and
+/// observation_boundary.rs; replaces their three truncated
+/// stage/kind/message-only local helpers.
+pub(super) fn signature(errors: &EngineErrors) -> Vec<ErrorSignature> {
+    errors.errors.iter().map(error_signature).collect()
 }
 
 #[test]

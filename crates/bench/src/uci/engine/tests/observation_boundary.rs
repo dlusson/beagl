@@ -16,7 +16,7 @@ use super::super::super::deadline::Deadline;
 use super::super::super::error::{EngineErrors, ErrorKind, ErrorStage};
 use super::super::construct::cleanup_child;
 use super::super::{ChildState, CleanupOps, UciEngine};
-use super::{Counters, fast_timeouts, mock_engine, sh_spawn, temp_script, wait_gone};
+use super::{Counters, fast_timeouts, mock_engine, sh_spawn, signature, temp_script, wait_gone};
 
 /// Shared delay state: the ops sit behind a trait object inside the
 /// engine, so the test reads delay progress through an Arc.
@@ -60,15 +60,6 @@ impl CleanupOps for DelayingOps {
         }
         child.try_wait()
     }
-}
-
-/// Structured comparison: stage/kind/message of every entry, in order.
-fn signature(errors: &EngineErrors) -> Vec<(ErrorStage, ErrorKind, String)> {
-    errors
-        .errors
-        .iter()
-        .map(|error| (error.stage, error.kind, error.message.clone()))
-        .collect()
 }
 
 #[test]
