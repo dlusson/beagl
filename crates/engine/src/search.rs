@@ -9,16 +9,29 @@ mod alphabeta;
 mod draw;
 mod move_picker;
 #[cfg(test)]
+mod move_picker_see_tests;
+#[cfg(test)]
 mod move_picker_tests;
 mod ordering;
 mod params;
+mod pruning;
+#[cfg(test)]
+mod pruning_tests;
 mod qsearch;
+mod see;
+#[cfg(test)]
+mod see_reference;
+#[cfg(test)]
+mod see_stats;
+#[cfg(test)]
+mod see_tests;
 mod time;
 mod tt;
 #[cfg(test)]
 mod zero_depth_tests;
 
 use alphabeta::{MAX_PLY, Searcher};
+pub use see::see_ge;
 pub use tt::TranspositionTable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

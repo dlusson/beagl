@@ -58,8 +58,8 @@ Running tests/puzzle_runner.rs (/tmp/build/bench/out/puzzle_runner)
 running 2 tests
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 Running unittests src/lib.rs (/tmp/build/engine/out/engine)
-running 115 tests
-test result: ok. 115 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+running 139 tests
+test result: ok. 139 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
 Running tests/allocation.rs (/tmp/build/engine/out/allocation)
 running 1 tests
 test board_movegen_eval_and_search_do_not_allocate ... ok
@@ -159,7 +159,7 @@ class SemanticTests(unittest.TestCase):
     def test_workspace_happy_and_failure_paths(self):
         path = self.write("workspace.log", workspace_log())
         details = checks.validate_workspace(path)
-        self.assertEqual(details["engine_unit_tests"], 115)
+        self.assertEqual(details["engine_unit_tests"], 139)
         self.assertEqual(details["parallel_perft_tests"], 19)
         with self.assertRaises(checks.CheckError):
             checks.validate_workspace(self.write("workspace-missing.log", workspace_log().replace("test random_oracle_games ... ok\n", "")))
@@ -182,9 +182,9 @@ class SemanticTests(unittest.TestCase):
             checks.validate_compliance(self.write("short.log", compliance_log(steps=39)), "raw")
         with self.assertRaises(checks.CheckError):
             checks.validate_compliance(self.write("failed.log", compliance_log() + "Failed Step 4: bad\n"), "raw")
-        bench = self.write("bench.txt", "596579 nodes 12345 nps\n")
-        self.assertEqual(checks.validate_bench(bench)["nodes"], 596579)
-        for name, text in (("nodes", "596578 nodes 1 nps\n"), ("nps", "596579 nodes 0 nps\n"), ("multiple", "596579 nodes 1 nps\n596579 nodes 2 nps\n")):
+        bench = self.write("bench.txt", "332502 nodes 12345 nps\n")
+        self.assertEqual(checks.validate_bench(bench)["nodes"], 332502)
+        for name, text in (("nodes", "332501 nodes 1 nps\n"), ("nps", "332502 nodes 0 nps\n"), ("multiple", "332502 nodes 1 nps\n332502 nodes 2 nps\n")):
             with self.subTest(name=name), self.assertRaises(checks.CheckError):
                 checks.validate_bench(self.write(f"bench-{name}.txt", text))
 

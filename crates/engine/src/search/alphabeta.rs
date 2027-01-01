@@ -11,6 +11,9 @@ use super::draw::DrawTracker;
 use super::move_picker::{History, MovePicker, record_cutoff};
 use super::ordering::is_quiet;
 use super::params::KILLER_SLOTS;
+#[cfg(test)]
+use super::pruning::PruneStats;
+use super::pruning::main_bad_capture_candidate;
 use super::time::TimeManager;
 use super::tt::{FLAG_EXACT, FLAG_LOWER, FLAG_UPPER, TTEntry, TranspositionTable, score_from_tt};
 
@@ -72,6 +75,8 @@ pub struct Searcher<'a> {
     pub(super) draw: DrawTracker<'a>,
     history: History,
     killers: [[Move; KILLER_SLOTS]; MAX_PLY],
+    #[cfg(test)]
+    pub(super) prune_stats: PruneStats,
 }
 
 impl<'a> Searcher<'a> {
@@ -102,6 +107,8 @@ impl<'a> Searcher<'a> {
             draw: DrawTracker::new(),
             history: [[[0; 64]; 64]; 2],
             killers: [[Move::NULL; KILLER_SLOTS]; MAX_PLY],
+            #[cfg(test)]
+            prune_stats: PruneStats::default(),
         }
     }
 
@@ -200,9 +207,10 @@ impl<'a> Searcher<'a> {
         }
         let preferred = self.pv.preferred(ply);
         self.pv.clear(ply);
+        let in_check = board.in_check(board.side_to_move);
         let moves = legal_moves(board, GenMode::All);
         if moves.is_empty() {
-            return if board.in_check(board.side_to_move) {
+            return if in_check {
                 Score::mated_at(ply)
             } else {
                 DRAW_SCORE
@@ -229,8 +237,25 @@ impl<'a> Searcher<'a> {
         let mut moves_searched = 0_usize;
         let mut cutoff = false;
 
-        while let Some(mv) = picker.next(board, &self.history) {
+        while let Some(picked) = picker.next(board, &self.history) {
+            let mv = picked.mv;
             let child = board.make_move(mv);
+            let prune_candidate = main_bad_capture_candidate(
+                depth,
+                pv_node,
+                in_check,
+                alpha,
+                beta,
+                moves_searched,
+                &picked,
+            );
+            if prune_candidate && self.child_allows_bad_capture_pruning(&child, ply + 1) {
+                #[cfg(test)]
+                {
+                    self.prune_stats.main_skipped += 1;
+                }
+                continue;
+            }
             let score = if moves_searched == 0 {
                 self.negamax_child(&child, depth - 1, ply + 1, -beta, -alpha, pv_node)
             } else {

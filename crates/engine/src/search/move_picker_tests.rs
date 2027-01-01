@@ -23,7 +23,7 @@ fn drain(
 ) -> MoveList {
     let mut picker = MovePicker::new(legal, tt_move, pv_move, killers);
     let mut output = MoveList::new();
-    while let Some(mv) = picker.next(board, history) {
+    while let Some(mv) = picker.next_move(board, history) {
         output.push(mv);
     }
     picker.assert_complete();
@@ -198,7 +198,7 @@ fn tactical_ties_are_stable() {
 }
 
 #[test]
-fn tactical_selection_prefers_higher_score_even_when_weaker_move_is_first() {
+fn good_tactical_precedes_quiets_and_bad_capture_follows() {
     let board = Board::from_fen("4k3/8/8/8/8/8/q6p/R3K2R w - - 0 1").unwrap();
     let legal = legal_moves(&board, GenMode::All);
     let queen_capture = find(&legal, "a1a2");
@@ -222,8 +222,14 @@ fn tactical_selection_prefers_higher_score_even_when_weaker_move_is_first() {
         [Move::NULL; KILLER_SLOTS],
         &history,
     );
+    assert_eq!(output.len(), reordered.len());
     assert_eq!(output.as_slice()[0], queen_capture);
-    assert_eq!(output.as_slice()[1], pawn_capture);
+    assert_eq!(output.as_slice()[output.len() - 1], pawn_capture);
+    assert_eq!(
+        &output.as_slice()[1..output.len() - 1],
+        &reordered.as_slice()[2..],
+        "all quiets must be emitted before the bad capture in stable order"
+    );
 }
 
 #[test]
@@ -254,17 +260,17 @@ fn quiet_scores_are_snapshotted_at_stage_entry() {
     history[0][from][to] = -100;
     let (_, from, to) = white_history_index(third);
     history[0][from][to] = 100;
-    assert_eq!(picker.next(&board, &history), Some(tt));
-    assert_eq!(picker.next(&board, &history), Some(pv));
+    assert_eq!(picker.next_move(&board, &history), Some(tt));
+    assert_eq!(picker.next_move(&board, &history), Some(pv));
     loop {
-        let mv = picker.next(&board, &history).unwrap();
+        let mv = picker.next_move(&board, &history).unwrap();
         if mv == killers[0] {
             break;
         }
         assert!(!is_quiet(mv), "unexpected quiet {mv} before killer stages");
     }
-    assert_eq!(picker.next(&board, &history), Some(killers[1]));
-    assert_eq!(picker.next(&board, &history), Some(third));
+    assert_eq!(picker.next_move(&board, &history), Some(killers[1]));
+    assert_eq!(picker.next_move(&board, &history), Some(third));
 
     // Once the quiet stage has started, later child updates must not reorder
     // its remaining moves. Live scoring would choose `first` (1000), while the
@@ -273,8 +279,8 @@ fn quiet_scores_are_snapshotted_at_stage_entry() {
     history[0][from][to] = 1_000;
     let (_, from, to) = white_history_index(second);
     history[0][from][to] = -1_000;
-    assert_eq!(picker.next(&board, &history), Some(second));
-    while picker.next(&board, &history).is_some() {}
+    assert_eq!(picker.next_move(&board, &history), Some(second));
+    while picker.next_move(&board, &history).is_some() {}
     picker.assert_complete();
 }
 
@@ -300,14 +306,14 @@ fn newly_written_cutoff_history_changes_the_next_iteration_order() {
     // Isolate history from the killer slots: the newly written +4 entry must
     // beat all untouched zero entries in the next iterative-deepening picker.
     let mut next_iteration = MovePicker::new(legal, None, None, [Move::NULL; KILLER_SLOTS]);
-    assert_eq!(next_iteration.next(&board, &history), Some(cutoff));
-    while next_iteration.next(&board, &history).is_some() {}
+    assert_eq!(next_iteration.next_move(&board, &history), Some(cutoff));
+    while next_iteration.next_move(&board, &history).is_some() {}
     next_iteration.assert_complete();
 
     let fresh_history = [[[0; 64]; 64]; 2];
     let mut fresh_search = MovePicker::new(legal, None, None, [Move::NULL; KILLER_SLOTS]);
     assert_eq!(
-        fresh_search.next(&board, &fresh_history),
+        fresh_search.next_move(&board, &fresh_history),
         Some(legal.as_slice()[0])
     );
 }

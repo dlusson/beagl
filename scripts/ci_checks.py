@@ -60,7 +60,7 @@ FASTCHESS_VERSION = "fastchess alpha 1.8.3 compiled for ubuntu-22.04 20261107-d7
 FASTCHESS_BINARY_SHA256 = "091bf93dcf08e15d14b77bc2374d0a423982b32200e8add69f17bace3a34b31f"
 FASTCHESS_ARCHIVE_SHA256 = "7ab4879eda78de88f210d87c04c65f9ea274d20e18d4f1745c6a3ddd8ef35d7e"
 EXPECTED_PYTHON_TESTS = 38
-EXPECTED_SMOKE_RESULTS_SHA256 = "1885eb5c3194c3b0b47b8b77046b6b24f6c67b2e22fdc2e16d3c7c64eed1e65a"
+EXPECTED_SMOKE_RESULTS_SHA256 = "73b82bc1a9ec9bf39ef4d153985538a7d54729ca732696b0050af5f5f6c24a10"
 
 
 class CheckError(RuntimeError):
@@ -176,8 +176,8 @@ def validate_workspace(path: Path) -> dict:
             require(match is not None and match.group(2) == "0", f"failing/malformed workspace summary: {line}")
     sections = _sections(lines)
     engine = _section(sections, "build/engine/", "src/lib.rs")
-    require(any(line == "running 115 tests" for line in engine), "engine unit suite is not 115 tests")
-    _require_summary(engine, 115)
+    require(any(line == "running 139 tests" for line in engine), "engine unit suite is not 139 tests")
+    _require_summary(engine, 139)
     fuzz = _section(sections, "tests/shakmaty_fuzz.rs")
     require(any(line == "running 4 tests" for line in fuzz), "oracle suite is not four tests")
     _require_summary(fuzz, 4)
@@ -203,7 +203,7 @@ def validate_workspace(path: Path) -> dict:
     _require_summary(bench, 7)
     _require_summary(_section(sections, "tests/engine_fens.rs"), 1)
     _require_summary(_section(sections, "tests/puzzle_runner.rs"), 2)
-    return {"engine_unit_tests": 115, "oracle_tests": 4, "ordinary_perft_passed": 2, "ordinary_perft_ignored": 3, "parallel_perft_tests": parallel_details["count"], "bench_unit_tests": 7}
+    return {"engine_unit_tests": 139, "oracle_tests": 4, "ordinary_perft_passed": 2, "ordinary_perft_ignored": 3, "parallel_perft_tests": parallel_details["count"], "bench_unit_tests": 7}
 
 
 def validate_python_tests(path: Path) -> dict:
@@ -246,7 +246,7 @@ def validate_bench(path: Path) -> dict:
     match = re.fullmatch(r"(\d+) nodes (\d+) nps", raw)
     require(match is not None, f"bench output mismatch: {raw!r}")
     nodes, nps = int(match.group(1)), int(match.group(2))
-    require(nodes == 596579, f"bench nodes {nodes} != 596579")
+    require(nodes == 332502, f"bench nodes {nodes} != 332502")
     require(nps > 0, "bench NPS is not positive")
     return {"nodes": nodes, "nps": nps, "raw": raw}
 

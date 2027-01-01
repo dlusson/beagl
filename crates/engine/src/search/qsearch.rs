@@ -5,6 +5,7 @@ use crate::types::{DRAW_SCORE, INFINITY, Move, MoveList, PieceKind, Score};
 
 use super::alphabeta::{MAX_PLY, Searcher};
 use super::ordering::{move_to_front, order_by_mvv_lva};
+use super::see::see_ge;
 
 fn is_qsearch_move(mv: Move) -> bool {
     mv.is_capture() || mv.promotion_kind() == Some(PieceKind::Queen)
@@ -82,6 +83,14 @@ impl<'a> Searcher<'a> {
 
         for mv in moves.iter() {
             let child = board.make_move(*mv);
+            let prune_candidate = !in_check && mv.is_capture() && !see_ge(board, *mv, 0);
+            if prune_candidate && self.child_allows_bad_capture_pruning(&child, ply + 1) {
+                #[cfg(test)]
+                {
+                    self.prune_stats.qsearch_skipped += 1;
+                }
+                continue;
+            }
             self.draw.push_child(child.hash, ply + 1);
             let score = -self.qsearch(&child, ply + 1, -beta, -alpha);
             self.draw.pop_child(ply + 1);

@@ -54,8 +54,8 @@ Running tests/puzzle_runner.rs (/tmp/build/bench/out/puzzle_runner)
 running 2 tests
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 Running unittests src/lib.rs (/tmp/build/engine/out/engine)
-running 115 tests
-test result: ok. 115 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+running 139 tests
+test result: ok. 139 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
 Running tests/allocation.rs (/tmp/build/engine/out/allocation)
 running 1 tests
 test board_movegen_eval_and_search_do_not_allocate ... ok
@@ -191,8 +191,8 @@ class GateFixture:
         self.before_after(directory, "bench")
         (directory / "fastchess-compliance.log").write_text(compliance_log())
         (directory / "script-compliance.log").write_text(compliance_log(script=True))
-        (directory / "bench_output.txt").write_text("596579 nodes 100 nps\n")
-        (directory / "bench_output_second.txt").write_text("596579 nodes 101 nps\n")
+        (directory / "bench_output.txt").write_text("332502 nodes 100 nps\n")
+        (directory / "bench_output_second.txt").write_text("332502 nodes 101 nps\n")
         (directory / "smoke_results.json").write_text(json.dumps(self.smoke))
         (directory / "smoke_report.md").write_text(f"Git SHA: `{SHA[:7]}`\n")
         (directory / "fastchess-version.log").write_text(checks.FASTCHESS_VERSION + "\n")

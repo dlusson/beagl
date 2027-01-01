@@ -57,6 +57,11 @@ impl<'a> DrawTracker<'a> {
         self.len = child_ply;
     }
 
+    #[cfg(test)]
+    pub(super) fn debug_len(&self) -> usize {
+        self.len
+    }
+
     /// TT identity is deliberately separate from repetition-pure Board.hash.
     /// It includes the clock and only the reversible window that can affect
     /// current or descendant draw decisions; older history remains shareable.
