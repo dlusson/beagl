@@ -8,3 +8,9 @@
 pub const KILLER_SLOTS: usize = 2;
 /// Maximum quadratic depth bonus for a quiet beta cutoff (Step 3.1).
 pub const HISTORY_BONUS_CAP: i32 = 400;
+/// First completed iteration depth that uses an aspiration window (Step 3.3).
+pub const ASPIRATION_MIN_DEPTH: u32 = 4;
+/// Initial aspiration half-width around the previous root score, in cp (Step 3.3).
+pub const ASPIRATION_INITIAL_DELTA: i16 = 50;
+/// Widening retries before falling back to the full window (Step 3.3).
+pub const ASPIRATION_MAX_RETRIES: u8 = 4;

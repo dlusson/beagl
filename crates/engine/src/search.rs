@@ -3,9 +3,12 @@ use std::time::{Duration, Instant};
 
 use crate::board::movegen::{GenMode, legal_moves};
 use crate::position::Position;
-use crate::types::{DRAW_SCORE, INFINITY, Move, MoveList, Score};
+use crate::types::{DRAW_SCORE, Move, MoveList, Score};
 
 mod alphabeta;
+mod aspiration;
+#[cfg(test)]
+mod aspiration_tests;
 mod draw;
 mod move_picker;
 #[cfg(test)]
@@ -19,6 +22,7 @@ mod tt;
 mod zero_depth_tests;
 
 use alphabeta::{MAX_PLY, Searcher};
+use aspiration::{AspirationResult, AspirationWindow};
 pub use tt::TranspositionTable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +47,12 @@ pub struct SearchResult {
     pub nps: u64,
     pub best_move: Move,
     pub pv: MoveList,
+    #[cfg(test)]
+    pub(crate) aspiration_fail_lows: u32,
+    #[cfg(test)]
+    pub(crate) aspiration_fail_highs: u32,
+    #[cfg(test)]
+    pub(crate) aspiration_fallbacks: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,14 +130,48 @@ where
         }
     };
 
-    for depth in 1..=max_depth {
+    #[cfg(test)]
+    let mut aspiration_fail_lows = 0_u32;
+    #[cfg(test)]
+    let mut aspiration_fail_highs = 0_u32;
+    #[cfg(test)]
+    let mut aspiration_fallbacks = 0_u32;
+    'iterations: for depth in 1..=max_depth {
         if searcher.aborted || searcher.limits_exceeded() {
             break;
         }
-        let score = searcher.negamax(&board, depth, 0, -INFINITY, INFINITY);
-        if searcher.aborted {
-            break;
-        }
+        let mut window = AspirationWindow::for_depth(best_score, depth);
+        let score = loop {
+            let attempt = searcher.negamax(&board, depth, 0, window.alpha(), window.beta());
+            if searcher.aborted {
+                break 'iterations;
+            }
+            match window.classify(attempt) {
+                AspirationResult::InWindow => break attempt,
+                AspirationResult::FailLow => {
+                    #[cfg(test)]
+                    {
+                        aspiration_fail_lows += 1;
+                    }
+                    window.widen_low(attempt);
+                    #[cfg(test)]
+                    if window.is_full() {
+                        aspiration_fallbacks += 1;
+                    }
+                }
+                AspirationResult::FailHigh => {
+                    #[cfg(test)]
+                    {
+                        aspiration_fail_highs += 1;
+                    }
+                    window.widen_high(attempt);
+                    #[cfg(test)]
+                    if window.is_full() {
+                        aspiration_fallbacks += 1;
+                    }
+                }
+            }
+        };
         completed_depth = depth;
         best_score = score;
         let line = searcher.line(0);
@@ -183,6 +227,12 @@ where
         nps,
         best_move,
         pv: best_pv,
+        #[cfg(test)]
+        aspiration_fail_lows,
+        #[cfg(test)]
+        aspiration_fail_highs,
+        #[cfg(test)]
+        aspiration_fallbacks,
     }
 }
 
